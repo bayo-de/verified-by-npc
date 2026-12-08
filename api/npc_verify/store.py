@@ -94,6 +94,7 @@ CREATE TABLE IF NOT EXISTS attestations (
   claim_hash    TEXT,
   signature_b64 TEXT NOT NULL,
   key_id        TEXT NOT NULL,
+  sig_alg       TEXT NOT NULL DEFAULT 'Ed25519',
   anchor_chain  TEXT NOT NULL DEFAULT 'base',
   anchor_tx     TEXT,
   anchor_hash   TEXT NOT NULL,
@@ -559,6 +560,34 @@ CREATE TABLE IF NOT EXISTS credit_referrals (
 CREATE INDEX IF NOT EXISTS idx_cref_referrer
   ON credit_referrals (referrer_code_hash, linked_at);
 
+-- Hosted model calls (npc_verify.hosted_models, 2026-12-02): one
+-- row per NPC-hosted model call charged to a ledger row, at $NPC
+-- granularity the integer-unit ledger cannot hold. The row is
+-- the usage record (provider, model, measured tokens, the exact
+-- $NPC cost, and the whole ledger units that call's settlement
+-- landed); the conversation text never lands here. The account's
+-- lifetime hosted cost is the sum of its rows' cost_npc, and the
+-- units that total owes are credits.hosted_units_for_total of
+-- it, so the settled units across rows always cover the exact
+-- cost and the sub-unit remainder is arithmetic, never a second
+-- balance. call_id is the primary key, so a replayed record of
+-- the same call lands nothing twice.
+CREATE TABLE IF NOT EXISTS hosted_model_calls (
+  call_id        TEXT PRIMARY KEY,
+  code_hash      TEXT NOT NULL,
+  provider       TEXT NOT NULL,
+  model          TEXT NOT NULL,
+  tokens_in      INTEGER NOT NULL DEFAULT 0,
+  cached_tokens_in INTEGER NOT NULL DEFAULT 0,
+  tokens_out     INTEGER NOT NULL DEFAULT 0,
+  usage_estimated INTEGER NOT NULL DEFAULT 0,
+  cost_npc       INTEGER NOT NULL DEFAULT 0,
+  units_charged  INTEGER NOT NULL DEFAULT 0,
+  created_at     TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_hosted_code
+  ON hosted_model_calls (code_hash, created_at);
+
 -- Onchain anchoring (npc_verify.anchor): one row per batch of
 -- registrations whose Merkle root is written to Base, and one row
 -- per record carrying its leaf hash and Merkle proof. The batch row
@@ -793,12 +822,27 @@ class Store:
             self._migrate_registrations()
             self._migrate_credits()
             self._migrate_monitoring()
+            self._migrate_attestations()
             self.db.commit()
 
     @property
     def db_lock(self):
         """Shared lock, so the memory store can guard the same connection."""
         return self._lock
+
+    def _migrate_attestations(self):
+        """sig_alg column on attestations (crypto-agility, P2-5).
+
+        Older databases get the column via ALTER TABLE with the
+        Ed25519 default, which is the only algorithm any attestation
+        minted before the column existed can carry.
+        """
+        cols = {r["name"]
+                for r in self.db.execute("PRAGMA table_info(attestations)")}
+        if "sig_alg" not in cols:
+            self.db.execute(
+                "ALTER TABLE attestations ADD COLUMN sig_alg"
+                " TEXT NOT NULL DEFAULT 'Ed25519'")
 
     def _migrate_api_keys(self):
         """Company-layer columns on api_keys (added in Phase 3).
@@ -931,12 +975,14 @@ class Store:
         self._write(
             "INSERT INTO attestations (id, subject_type, subject_id, verdict,"
             " scope_json, tested_at, expires_at, findings_summary, claim_hash,"
-            " signature_b64, key_id, anchor_chain, anchor_tx, anchor_hash,"
+            " signature_b64, key_id, sig_alg, anchor_chain, anchor_tx,"
+            " anchor_hash,"
             " anchor_status, revoked, created_at)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (a.id, a.subject_type, a.subject_id, a.verdict,
              json.dumps(a.scope), a.tested_at, a.expires_at,
              a.findings_summary, a.claim_hash, a.signature_b64, a.key_id,
+             a.sig_alg,
              a.anchor_chain, a.anchor_tx, a.anchor_hash, a.anchor_status,
              1 if a.revoked else 0, a.created_at))
 
@@ -2807,6 +2853,70 @@ class Store:
                     "SELECT * FROM credit_codes WHERE code_hash=?",
                     (code_hash,)))
             return self._augment_credit_row(row, now)
+
+    # -- hosted model calls (npc_verify.hosted_models) ----------------
+    # The $NPC-granular half of the credit ledger: hosted calls
+    # record their exact cost here, and settle into the ledger's
+    # whole units through consume_credit (the service computes
+    # the owed difference; see credits.hosted_units_for_total).
+
+    def add_hosted_model_call(self, code_hash, call):
+        """Record one hosted model call under a ledger row.
+        Returns True when the row landed, False when this call
+        id was already recorded (a replay records nothing
+        twice)."""
+        with self._lock:
+            try:
+                self.db.execute(
+                    "INSERT INTO hosted_model_calls (call_id,"
+                    " code_hash, provider, model, tokens_in,"
+                    " cached_tokens_in, tokens_out,"
+                    " usage_estimated, cost_npc, units_charged,"
+                    " created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    (call["call_id"], code_hash, call["provider"],
+                     call["model"], int(call.get("tokens_in") or 0),
+                     int(call.get("cached_tokens_in") or 0),
+                     int(call.get("tokens_out") or 0),
+                     1 if call.get("usage_estimated") else 0,
+                     int(call.get("cost_npc") or 0),
+                     int(call.get("units_charged") or 0),
+                     call["created_at"]))
+            except Exception:
+                self.db.rollback()
+                return False
+            self.db.commit()
+            return True
+
+    def update_hosted_model_call_units(self, code_hash, call_id,
+                                       units_charged):
+        """Stamp the whole ledger units one recorded call's
+        settlement landed (the service settles after recording,
+        so the row lands first with zero and is stamped here).
+        code_hash is accepted for contract parity with the
+        DynamoDB store, whose rows are keyed by it."""
+        with self._lock:
+            self.db.execute(
+                "UPDATE hosted_model_calls SET units_charged=?"
+                " WHERE call_id=?",
+                (int(units_charged or 0), call_id))
+            self.db.commit()
+
+    def hosted_model_usage(self, code_hash):
+        """A ledger row's hosted totals: call count, the exact
+        lifetime cost in $NPC, and the whole units settled into
+        the ledger so far. An unseen row reads zeros."""
+        row = self._fetchone(
+            "SELECT COUNT(*) AS calls,"
+            " COALESCE(SUM(cost_npc), 0) AS total_cost_npc,"
+            " COALESCE(SUM(units_charged), 0) AS settled_units"
+            " FROM hosted_model_calls WHERE code_hash=?",
+            (code_hash,))
+        if row is None:
+            return {"calls": 0, "total_cost_npc": 0,
+                    "settled_units": 0}
+        return {"calls": row["calls"],
+                "total_cost_npc": row["total_cost_npc"],
+                "settled_units": row["settled_units"]}
 
     def consume_credit(self, code_hash, image_identity, claim_hash,
                        charge_id, now, kind="standard",

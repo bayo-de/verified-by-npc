@@ -119,6 +119,19 @@ CODE_SYMBOLS = 20  # 20 symbols * 5 bits = 100 bits of entropy
 # that price, so the catalog is the money truth; price_cents
 # remains what the packs endpoint renders and what the purchase
 # page shows.
+#
+# Added 2026-11-23 (Bayo's go): the two desktop subscription
+# tiers above the Pass, wired to the catalog prices Bayo created
+# in the same Dashboard account on 2026-11-18 under the NPC
+# product (prod_VeZuGqcvbRtpv1). Amounts follow the locked
+# ladder at NPC_PER_LEDGER_UNIT_NPC (10,000 $NPC per check):
+# plan-100 grants 50,000 checks (500M $NPC) a month, plan-500
+# grants 300,000 (3B $NPC) a month; each carries the Pass's AI
+# sub-allowance ratio (400 of 1,000 = 40 percent). The $25
+# one-time top-up (100M $NPC, 10,000 checks) is deliberately NOT
+# listed yet: no one-time $25 catalog price exists in the
+# account, and a pack without a price id can never check out,
+# so it joins this list when its price is created.
 DEFAULT_PACKS = [
     {"id": "verifier-pass", "label": "Verifier Pass", "checks": 1000,
      "price_cents": 2500, "currency": "usd", "kind": "access",
@@ -130,6 +143,14 @@ DEFAULT_PACKS = [
     {"id": "checks-250", "label": "250 checks", "checks": 250,
      "price_cents": 1900, "currency": "usd", "kind": "pack",
      "stripe_price_id": "price_1UVmMeAmXrDzn7XP7lSWVGBR"},
+    {"id": "plan-100", "label": "$100 plan", "checks": 50000,
+     "price_cents": 10000, "currency": "usd", "kind": "access",
+     "ai_checks": 20000, "interval": "month",
+     "stripe_price_id": "price_1UdGl7AmXrDzn7XPZ2LaFesk"},
+    {"id": "plan-500", "label": "$500 plan", "checks": 300000,
+     "price_cents": 50000, "currency": "usd", "kind": "access",
+     "ai_checks": 120000, "interval": "month",
+     "stripe_price_id": "price_1UdGl7AmXrDzn7XPsRN7ujTj"},
 ]
 
 # Pack kinds the loader preserves. Both are on sale: "pack" is a
@@ -281,6 +302,109 @@ def run_max_ledger_units():
     figure a balance must cover before a run starts, so a completed
     run's charge can always land in full (see npc_verify.runs)."""
     return max(entry["ledger_units"] for entry in NPC_RUN_RATES)
+
+
+# -- hosted model rates (PROPOSED, awaiting Bayo's ruling) -------------------
+#
+# NPC_HOSTED_MODEL_RATES is the ONE config table for NPC-hosted
+# model calls (npc_verify.hosted_models): the desktop app's two
+# named model choices (Ergo on Amazon Bedrock, Muse Wonder on
+# Meta) served through the NPC Verify gateway on NPC's own
+# provider accounts, charged to the signed-in account's balance.
+# Rates live here and nowhere else, in the same configuration
+# style as DEFAULT_PACKS and NPC_RUN_RATES above, so Bayo's
+# ruling on the prices is a one-line change to this table.
+#
+# The seeded prices are PROPOSED defaults from
+# hosted-model-gateway-spec-2026-12-02.md. They are NOT decided
+# prices: they await Bayo's ruling, and every surface that shows
+# them marks them proposed.
+#
+# The math, from the locked denomination: the $25 top-up is
+# 100,000,000 $NPC, so $1 of provider cost is 4,000,000 $NPC at
+# raw cost (NPC_NPC_PER_USD below). Provider prices on file:
+# Ergo $1 per million input tokens and $3 per million output;
+# Muse Wonder $4 input, $0.20 cached input, $20 output. The
+# proposed rates are 2 times raw cost on every line. Ergo
+# publishes no separate cached-input price in the facts on file,
+# so its cached tokens price at its input rate.
+NPC_NPC_PER_USD = 4_000_000
+
+NPC_HOSTED_MODEL_RATES = {
+    "bedrock": {
+        "label": "Ergo (Amazon)",
+        "model": "global.amazon.ergo-1.0",
+        "input_npc_per_mtok": 8_000_000,
+        "cached_input_npc_per_mtok": 8_000_000,
+        "output_npc_per_mtok": 24_000_000,
+    },
+    "meta": {
+        "label": "Muse Wonder (Meta)",
+        "model": "muse-wonder-1.0",
+        "input_npc_per_mtok": 32_000_000,
+        "cached_input_npc_per_mtok": 1_600_000,
+        "output_npc_per_mtok": 160_000_000,
+    },
+}
+
+# The sane minimum a balance must cover before a hosted call is
+# placed (about $0.025 at the locked denomination: enough for a
+# small real call on either provider). The call then settles on
+# its actual measured usage, exactly (see npc_verify.hosted_models).
+HOSTED_MIN_CALL_NPC = 100_000
+
+# One hosted call's output cap, in tokens: the bound that keeps a
+# single call's charge bounded (under about 1,000,000 $NPC at the
+# proposed rates, input caps included).
+HOSTED_MAX_OUTPUT_TOKENS = 2048
+
+
+def hosted_model_cost_npc(provider_id, tokens_in, cached_tokens_in,
+                          tokens_out):
+    """The exact $NPC charge for one hosted call's measured
+    usage, at the PROPOSED NPC_HOSTED_MODEL_RATES.
+
+    tokens_in is the provider's full reported input count and
+    cached_tokens_in the part of it the provider reports as
+    cached; the uncached remainder prices at the input rate.
+    The result is a whole number of $NPC, rounded up, so a call
+    never charges less than its measured cost at the table."""
+    rates = NPC_HOSTED_MODEL_RATES[provider_id]
+    total_in = max(0, int(tokens_in or 0))
+    cached = min(total_in, max(0, int(cached_tokens_in or 0)))
+    uncached = total_in - cached
+    out = max(0, int(tokens_out or 0))
+    weighted = (uncached * rates["input_npc_per_mtok"]
+                + cached * rates["cached_input_npc_per_mtok"]
+                + out * rates["output_npc_per_mtok"])
+    return -(-weighted // 1_000_000)
+
+
+def hosted_units_for_total(total_cost_npc):
+    """The whole ledger units a lifetime hosted cost owes: the
+    ledger counts units of NPC_PER_LEDGER_UNIT_NPC $NPC, and a
+    hosted total settles into them rounded up, so the settled
+    units always cover the exact cost and the difference (under
+    one unit) is the account's recorded remainder, never a loss
+    or a double spend."""
+    total = max(0, int(total_cost_npc or 0))
+    return -(-total // NPC_PER_LEDGER_UNIT_NPC)
+
+
+def public_hosted_rates(provider_id):
+    """One provider's proposed rate table as the models route
+    serves it: the rates themselves, marked proposed, with the
+    fixed model they price."""
+    rates = NPC_HOSTED_MODEL_RATES[provider_id]
+    return {
+        "model": rates["model"],
+        "label": rates["label"],
+        "rates_proposed": True,
+        "input_npc_per_mtok": rates["input_npc_per_mtok"],
+        "cached_input_npc_per_mtok":
+            rates["cached_input_npc_per_mtok"],
+        "output_npc_per_mtok": rates["output_npc_per_mtok"],
+    }
 
 
 def pack_grant_view(row):

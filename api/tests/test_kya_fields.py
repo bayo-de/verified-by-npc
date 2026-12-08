@@ -53,12 +53,13 @@ AGENT_BODY_KEYS = {"agent_id", "verdict", "scope", "valid_from",
 ATTESTATION_BODY_KEYS = {"id", "subject_type", "subject_id",
                          "verdict", "scope", "tested_at",
                          "expires_at", "findings_summary",
-                         "signature", "key_id", "onchain_anchor",
+                         "signature", "key_id", "sig_alg",
+                         "onchain_anchor",
                          "revoked", "created_at"}
 REGISTRATION_KEYS = {"record_type", "record_id", "kind", "status",
                      "status_label", "agent_name", "owner_name",
                      "homepage", "description", "registered_at",
-                     "checks_run", "checks_not_run", "key_id",
+                     "checks_run", "checks_not_run", "key_id", "sig_alg",
                      "signature"}
 
 
@@ -162,7 +163,7 @@ class KyaModelUnitTests(KyaFlagMixin, unittest.TestCase):
             "tested_at": "2026-09-20T12:00:00+00:00",
             "expires_at": "2027-09-20T12:00:00+00:00",
             "findings_summary": "Passed.", "signature": "",
-            "key_id": "",
+            "key_id": "", "sig_alg": "Ed25519",
             "onchain_anchor": {"chain": "base", "tx": None,
                                "hash": "", "status": "not_anchored"},
             "revoked": False,
