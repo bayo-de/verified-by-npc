@@ -147,7 +147,8 @@ class DynamoDBStore:
             "expires_at": a.expires_at,
             "findings_summary": a.findings_summary,
             "claim_hash": a.claim_hash, "signature_b64": a.signature_b64,
-            "key_id": a.key_id, "anchor_chain": a.anchor_chain,
+            "key_id": a.key_id, "sig_alg": a.sig_alg,
+            "anchor_chain": a.anchor_chain,
             "anchor_tx": a.anchor_tx, "anchor_hash": a.anchor_hash,
             "anchor_status": a.anchor_status,
             "revoked": 1 if a.revoked else 0, "created_at": a.created_at,
@@ -1858,6 +1859,57 @@ class DynamoDBStore:
                 row["redeemed_at"] = now
                 self._put_row("CREDIT_CODE", code_hash, row)
             return self._augment_credit_row(row, now)
+
+    # -- hosted model calls (npc_verify.hosted_models) ----------------
+    # Same contract as the SQLite store: one row per hosted call
+    # under the ledger row's hash, the exact $NPC cost on the row,
+    # and lifetime totals summed from the rows.
+
+    def add_hosted_model_call(self, code_hash, call):
+        """Record one hosted model call. Returns True when the
+        row landed, False when this call id was already
+        recorded."""
+        row = {"call_id": call["call_id"], "code_hash": code_hash,
+               "provider": call["provider"], "model": call["model"],
+               "tokens_in": int(call.get("tokens_in") or 0),
+               "cached_tokens_in":
+                   int(call.get("cached_tokens_in") or 0),
+               "tokens_out": int(call.get("tokens_out") or 0),
+               "usage_estimated":
+                   1 if call.get("usage_estimated") else 0,
+               "cost_npc": int(call.get("cost_npc") or 0),
+               "units_charged": int(call.get("units_charged") or 0),
+               "created_at": call["created_at"]}
+        with self._lock:
+            return bool(self._put_row(
+                "HOSTED_CALL#" + code_hash, call["call_id"], row,
+                if_absent=True))
+
+    def update_hosted_model_call_units(self, code_hash, call_id,
+                                       units_charged):
+        """Stamp the whole ledger units one recorded call's
+        settlement landed (the service settles after recording,
+        so the row lands first with zero and is stamped here)."""
+        with self._lock:
+            pk = "HOSTED_CALL#" + code_hash
+            row = self._get_row(pk, call_id)
+            if row is None:
+                return
+            row["units_charged"] = int(units_charged or 0)
+            self._put_row(pk, call_id, row)
+
+    def hosted_model_usage(self, code_hash):
+        """A ledger row's hosted totals, summed from its call
+        rows. An unseen row reads zeros."""
+        with self._lock:
+            rows = self._query_rows("HOSTED_CALL#" + code_hash)
+            return {
+                "calls": len(rows),
+                "total_cost_npc": sum(
+                    int(r.get("cost_npc") or 0) for r in rows),
+                "settled_units": sum(
+                    int(r.get("units_charged") or 0) for r in rows),
+            }
 
     def consume_credit(self, code_hash, image_identity, claim_hash,
                        charge_id, now, kind="standard",

@@ -142,6 +142,26 @@ Endpoints:
                                            charged exactly once on
                                            completion only, at the
                                            NPC_RUN_RATES draft bands)
+  GET  /v1/account/models                 (account session; the
+                                           hosted providers'
+                                           availability and their
+                                           PROPOSED rate tables,
+                                           plus the account's
+                                           hosted position)
+  POST /v1/account/models/{provider}/chat (account session; one
+                                           conversation turn on
+                                           NPC's own provider keys
+                                           for the named model,
+                                           charged to the account's
+                                           balance in $NPC on
+                                           measured usage, at the
+                                           PROPOSED
+                                           NPC_HOSTED_MODEL_RATES;
+                                           a resting provider
+                                           answers 503 plainly, a
+                                           short balance 402
+                                           before any provider
+                                           call)
   POST /v1/auth/handoff/complete          (account session; complete
                                            a pending desktop handoff
                                            from an existing web
@@ -184,6 +204,7 @@ from . import accounts as accounts_module
 from . import uploads as uploads_module
 from . import signin_page as signin_page_module
 from . import runs as runs_module
+from . import hosted_models as hosted_models_module
 from . import social as social_module
 from . import kya as kya_module
 from . import pact
@@ -491,6 +512,8 @@ def _attestation_body(store, row):
         "findings_summary": row["findings_summary"],
         "signature": row["signature_b64"],
         "key_id": row["key_id"],
+        "sig_alg": (row["sig_alg"] if "sig_alg" in row.keys()
+                    else "Ed25519"),
         "onchain_anchor": {
             "chain": row["anchor_chain"],
             "tx": row["anchor_tx"],
@@ -612,7 +635,7 @@ class App:
                  mailer=None, link_http=None, coinbase_reader=None,
                  payments=None, anchor_chain=None, video_detector=None,
                  audio_detector=None, media_fetcher=None,
-                 staging_store=None):
+                 staging_store=None, hosted_model_providers=None):
         self.store = make_store(db_path)
         self.keys = KeyRegistry(self.store, keys_dir)
         self.auth = Auth(self.store)
@@ -704,6 +727,14 @@ class App:
         # inject a chat provider drive runs with the same fake.
         self.runs = runs_module.RunService(
             self.store, self.keys, chat_service=self.chat)
+        # NPC-hosted model calls (npc_verify.hosted_models). The
+        # providers come from the server environment
+        # (NPC_HOSTED_*_API_KEY) when not injected; with no key a
+        # provider rests and its routes answer the plain
+        # not-available-yet state. Tests inject fake providers
+        # here, keyed by provider id.
+        self.hosted_models = hosted_models_module.HostedModelService(
+            self.store, providers=hosted_model_providers)
         self.keys.ensure_bootstrap()
         # Trust-layer memory shares the API store's connection and
         # lock on the SQLite backend. The DynamoDB backend has no
@@ -1809,6 +1840,7 @@ class App:
             key_id, sig = app.keys.sign("issuer", canonicalize(core))
             att.signature_b64 = base64.b64encode(sig).decode()
             att.key_id = key_id
+            att.sig_alg = app.keys.algorithm_for(key_id)
             # Anchor hash recorded locally; NO chain write in Phase 1.
             att.anchor_hash = hashlib.sha256(
                 canonicalize(core)).hexdigest()
@@ -1819,6 +1851,7 @@ class App:
                 "id": att.id,
                 "signature": att.signature_b64,
                 "key_id": att.key_id,
+                "sig_alg": att.sig_alg,
                 "onchain_anchor": {
                     "chain": att.anchor_chain,
                     "tx": None,
@@ -3998,6 +4031,42 @@ class App:
             account, _session = ctx
             return app.runs.create_run(account, record_id, req.body)
 
+        # -- NPC-hosted model calls (npc_verify.hosted_models) --------
+        # The desktop's two named model choices (Ergo, Muse
+        # Wonder) served on NPC's own provider keys, charged to
+        # the signed-in account's balance in $NPC on measured
+        # usage. The session is the only identity: the charged
+        # ledger row derives from the session's account alone,
+        # and no body field is read for identity. A provider NPC
+        # has not configured rests, and the routes answer its
+        # plain not-available-yet state; a short balance answers
+        # 402 before any provider call. The chat POST rides the
+        # idempotency wrapper with the route scoped to the
+        # account, so a retried send replays the first answer
+        # instead of calling or charging twice, and one account's
+        # key can never replay another's answer.
+        @app.route("GET", r"^/v1/account/models$")
+        def account_models(req):
+            ctx = _account_ctx(req)
+            if ctx is None:
+                return errors.unauthorized()
+            account, _session = ctx
+            return 200, app.hosted_models.models_body(account)
+
+        @app.route("POST",
+                   r"^/v1/account/models/(?P<provider>[^/]{1,32})/chat$")
+        def account_model_chat(req, provider):
+            ctx = _account_ctx(req)
+            if ctx is None:
+                return errors.unauthorized()
+            account, _session = ctx
+            route = "POST /v1/account/models/chat:" \
+                + account["account_id"]
+            return app._idempotent(
+                req, route,
+                lambda: app.hosted_models.chat(
+                    account, provider, req.body))
+
     # -- idempotency (audit D4) ---------------------------------------------
     def _idempotent(self, req, route, produce):
         """Honor an optional Idempotency-Key header on a minting POST.
@@ -4197,14 +4266,15 @@ def create_app(db_path: str, keys_dir: str, detector=None,
                coinbase_reader=None, payments=None,
                anchor_chain=None, video_detector=None,
                audio_detector=None, media_fetcher=None,
-               staging_store=None) -> App:
+               staging_store=None, hosted_model_providers=None) -> App:
     return App(db_path, keys_dir, detector=detector, fetcher=fetcher,
                chat_provider=chat_provider, chat_config=chat_config,
                mailer=mailer, link_http=link_http,
                coinbase_reader=coinbase_reader, payments=payments,
                anchor_chain=anchor_chain, video_detector=video_detector,
                audio_detector=audio_detector, media_fetcher=media_fetcher,
-               staging_store=staging_store)
+               staging_store=staging_store,
+               hosted_model_providers=hosted_model_providers)
 
 
 def run(db_path: str, keys_dir: str, host="127.0.0.1", port=8787):

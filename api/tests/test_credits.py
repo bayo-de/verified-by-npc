@@ -384,7 +384,8 @@ class DefaultPacksTest(CreditsHttpBase):
             [(p["id"], p["checks"], p["price_cents"])
              for p in body["packs"]],
             [("verifier-pass", 1000, 2500), ("checks-100", 100, 900),
-             ("checks-250", 250, 1900)])
+             ("checks-250", 250, 1900), ("plan-100", 50000, 10000),
+             ("plan-500", 300000, 50000)])
         # The Pass leads the list, on sale, with its terms exposed
         # (Bayo switched it on 2026-10-28).
         lead = body["packs"][0]
@@ -1034,7 +1035,9 @@ class CreditsUnitTest(unittest.TestCase):
         self.assertEqual(by_id, {
             "verifier-pass": "price_1UVmNkAmXrDzn7XPqeRHwIkZ",
             "checks-100": "price_1UVmMeAmXrDzn7XPOECPoeSR",
-            "checks-250": "price_1UVmMeAmXrDzn7XP7lSWVGBR"})
+            "checks-250": "price_1UVmMeAmXrDzn7XP7lSWVGBR",
+            "plan-100": "price_1UdGl7AmXrDzn7XPZ2LaFesk",
+            "plan-500": "price_1UdGl7AmXrDzn7XPsRN7ujTj"})
         # a malformed price id poisons the whole override, so the
         # decided defaults (with their catalog wiring) stand
         bad = {"NPC_CREDITS_PACKS_JSON": json.dumps([
