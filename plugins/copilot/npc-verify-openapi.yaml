@@ -93,6 +93,12 @@ paths:
         statement, and you want to check it against NPC Labs' verified
         attestation records. Returns the sanitized attestation summary, or
         unknown when no record matches. Unknown is never presented as false.
+        A hash may instead match a public registration (registrations are
+        indexed by the hash of their locator address and by the content
+        hash recorded at intake): the answer then carries
+        match_type "registration" and the record's own standing,
+        "registered, checks pending". A registration is not a verification
+        and issues no verification mark.
       requestBody:
         required: true
         content:

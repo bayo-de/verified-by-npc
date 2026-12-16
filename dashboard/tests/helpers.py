@@ -62,6 +62,17 @@ class DashTestCase(unittest.TestCase):
         conn.close()
         return status, data
 
+    def get_with_headers(self, path):
+        conn = http.client.HTTPConnection("127.0.0.1", self.dash_port,
+                                          timeout=10)
+        conn.request("GET", path)
+        resp = conn.getresponse()
+        data = resp.read().decode("utf-8")
+        status = resp.status
+        headers = dict(resp.getheaders())
+        conn.close()
+        return status, headers, data
+
     def post_form(self, path, fields):
         body = urllib.parse.urlencode(fields).encode()
         conn = http.client.HTTPConnection("127.0.0.1", self.dash_port,

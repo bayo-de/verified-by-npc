@@ -94,6 +94,7 @@ CREATE TABLE IF NOT EXISTS attestations (
   claim_hash    TEXT,
   signature_b64 TEXT NOT NULL,
   key_id        TEXT NOT NULL,
+  sig_alg       TEXT NOT NULL DEFAULT 'Ed25519',
   anchor_chain  TEXT NOT NULL DEFAULT 'base',
   anchor_tx     TEXT,
   anchor_hash   TEXT NOT NULL,
@@ -234,6 +235,70 @@ CREATE TABLE IF NOT EXISTS verification_requests (
   requested_at      TEXT NOT NULL,
   record_json       TEXT NOT NULL
 );
+-- The automated verification route's working state (Phase 1 of
+-- the agent verification flow spec, 2026-12-14): the evidence an
+-- owner submits for one agent (declared boundaries, shape and
+-- settings fingerprint, trial-task results), latest submission
+-- per subject, and the latest evaluation outcome per subject
+-- (verdict issued, verdict held for balance, or in review with
+-- the reason). Both are signed records stored as JSON, keyed by
+-- the subject registration; the registration itself is never
+-- edited, exactly like the request partition above.
+CREATE TABLE IF NOT EXISTS verification_evidence (
+  subject_record_id TEXT PRIMARY KEY,
+  evidence_record_id TEXT NOT NULL UNIQUE,
+  email_hash        TEXT NOT NULL DEFAULT '',
+  submitted_at      TEXT NOT NULL,
+  record_json       TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS verification_evaluations (
+  subject_record_id TEXT PRIMARY KEY,
+  evaluation_record_id TEXT NOT NULL UNIQUE,
+  state             TEXT NOT NULL DEFAULT '',
+  evaluated_at      TEXT NOT NULL,
+  record_json       TEXT NOT NULL
+);
+-- Connected agents (Phase 2 of the agent verification flow
+-- spec, 2026-12-14): the ownership challenge (one live
+-- challenge per subject), the identity binding the proof
+-- minted (latest per subject), and the identity change events
+-- (append-only: a change is a fact on the record, never merged
+-- away). All are signed records stored as JSON, keyed by the
+-- subject registration, exactly like the partitions above.
+CREATE TABLE IF NOT EXISTS connected_challenges (
+  subject_record_id TEXT PRIMARY KEY,
+  challenge_record_id TEXT NOT NULL UNIQUE,
+  email_hash        TEXT NOT NULL DEFAULT '',
+  issued_at         TEXT NOT NULL,
+  record_json       TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS connected_bindings (
+  subject_record_id TEXT PRIMARY KEY,
+  binding_record_id TEXT NOT NULL UNIQUE,
+  bound_at          TEXT NOT NULL,
+  record_json       TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS connected_change_events (
+  subject_record_id TEXT NOT NULL,
+  event_record_id   TEXT NOT NULL UNIQUE,
+  observed_at       TEXT NOT NULL,
+  record_json       TEXT NOT NULL
+);
+-- Media records (media flow, Phase 3b): one row per signed media
+-- record, appended in declaration order. A correction appends a
+-- new row whose declaration names the record it supersedes; rows
+-- are never edited or removed. The fingerprint column is the
+-- file's SHA-256, indexed for the prior-record conflict check.
+CREATE TABLE IF NOT EXISTS media_records (
+  subject_record_id TEXT NOT NULL,
+  media_record_id   TEXT NOT NULL UNIQUE,
+  fingerprint       TEXT NOT NULL DEFAULT '',
+  email_hash        TEXT NOT NULL DEFAULT '',
+  declared_at       TEXT NOT NULL,
+  record_json       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_media_records_fingerprint
+  ON media_records (fingerprint);
 CREATE TABLE IF NOT EXISTS verification_request_attempts (
   id           INTEGER PRIMARY KEY AUTOINCREMENT,
   record_id    TEXT NOT NULL,
@@ -559,6 +624,34 @@ CREATE TABLE IF NOT EXISTS credit_referrals (
 CREATE INDEX IF NOT EXISTS idx_cref_referrer
   ON credit_referrals (referrer_code_hash, linked_at);
 
+-- Hosted model calls (npc_verify.hosted_models, 2026-12-02): one
+-- row per NPC-hosted model call charged to a ledger row, at $NPC
+-- granularity the integer-unit ledger cannot hold. The row is
+-- the usage record (provider, model, measured tokens, the exact
+-- $NPC cost, and the whole ledger units that call's settlement
+-- landed); the conversation text never lands here. The account's
+-- lifetime hosted cost is the sum of its rows' cost_npc, and the
+-- units that total owes are credits.hosted_units_for_total of
+-- it, so the settled units across rows always cover the exact
+-- cost and the sub-unit remainder is arithmetic, never a second
+-- balance. call_id is the primary key, so a replayed record of
+-- the same call lands nothing twice.
+CREATE TABLE IF NOT EXISTS hosted_model_calls (
+  call_id        TEXT PRIMARY KEY,
+  code_hash      TEXT NOT NULL,
+  provider       TEXT NOT NULL,
+  model          TEXT NOT NULL,
+  tokens_in      INTEGER NOT NULL DEFAULT 0,
+  cached_tokens_in INTEGER NOT NULL DEFAULT 0,
+  tokens_out     INTEGER NOT NULL DEFAULT 0,
+  usage_estimated INTEGER NOT NULL DEFAULT 0,
+  cost_npc       INTEGER NOT NULL DEFAULT 0,
+  units_charged  INTEGER NOT NULL DEFAULT 0,
+  created_at     TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_hosted_code
+  ON hosted_model_calls (code_hash, created_at);
+
 -- Onchain anchoring (npc_verify.anchor): one row per batch of
 -- registrations whose Merkle root is written to Base, and one row
 -- per record carrying its leaf hash and Merkle proof. The batch row
@@ -767,6 +860,84 @@ CREATE TABLE IF NOT EXISTS agent_runs (
 );
 CREATE INDEX IF NOT EXISTS idx_agent_runs_account
   ON agent_runs (account_id, created_at);
+-- Organizations (org server layer, 2026-12-12). One row per
+-- company; the company is an instance of its people's accounts
+-- (instance_id names the partition) and every other org table
+-- hangs off org_id, so no query can cross from one company into
+-- another. Membership is a signed, revocable grant on its own
+-- row: the grant is the only bridge between an account and a
+-- company, and its level is the permission model every org read
+-- filters by. Brain entries carry the filer's chosen floor
+-- (min_level); reviews carry the subject's disclosure beside the
+-- issuer's signature.
+CREATE TABLE IF NOT EXISTS orgs (
+  org_id           TEXT PRIMARY KEY,
+  name             TEXT NOT NULL,
+  tier             TEXT NOT NULL DEFAULT 'business',
+  instance_id      TEXT NOT NULL DEFAULT '',
+  owner_account_id TEXT NOT NULL,
+  pool_period      TEXT NOT NULL DEFAULT '',
+  revision         INTEGER NOT NULL DEFAULT 1,
+  created_at       TEXT NOT NULL,
+  updated_at       TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS org_memberships (
+  grant_id          TEXT PRIMARY KEY,
+  org_id            TEXT NOT NULL,
+  account_id        TEXT NOT NULL,
+  level             INTEGER NOT NULL DEFAULT 20,
+  level_name        TEXT NOT NULL DEFAULT 'member',
+  status            TEXT NOT NULL DEFAULT 'active',
+  granted_by        TEXT NOT NULL DEFAULT '',
+  granted_at        TEXT NOT NULL,
+  revoked_at        TEXT NOT NULL DEFAULT '',
+  revoked_by        TEXT NOT NULL DEFAULT '',
+  signature         TEXT NOT NULL DEFAULT '',
+  key_id            TEXT NOT NULL DEFAULT '',
+  revoked_signature TEXT NOT NULL DEFAULT '',
+  revoked_key_id    TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_orgmem_org
+  ON org_memberships (org_id);
+CREATE INDEX IF NOT EXISTS idx_orgmem_account
+  ON org_memberships (account_id);
+CREATE TABLE IF NOT EXISTS org_brain (
+  entry_id    TEXT PRIMARY KEY,
+  org_id      TEXT NOT NULL,
+  text        TEXT NOT NULL,
+  filed_by    TEXT NOT NULL,
+  added_by    TEXT NOT NULL DEFAULT '',
+  min_level   INTEGER NOT NULL DEFAULT 20,
+  source_json TEXT NOT NULL DEFAULT '{}',
+  created_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_orgbrain_org
+  ON org_brain (org_id, created_at);
+CREATE TABLE IF NOT EXISTS org_reviews (
+  review_id          TEXT PRIMARY KEY,
+  org_id             TEXT NOT NULL,
+  subject_account_id TEXT NOT NULL,
+  engagement         TEXT NOT NULL DEFAULT '',
+  text               TEXT NOT NULL,
+  issued_by          TEXT NOT NULL DEFAULT '',
+  issued_at          TEXT NOT NULL,
+  reply_json         TEXT NOT NULL DEFAULT '',
+  disclosure         TEXT NOT NULL DEFAULT 'hidden',
+  signature          TEXT NOT NULL DEFAULT '',
+  key_id             TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_orgrev_org
+  ON org_reviews (org_id, issued_at);
+CREATE TABLE IF NOT EXISTS org_draws (
+  draw_id    TEXT PRIMARY KEY,
+  org_id     TEXT NOT NULL,
+  account_id TEXT NOT NULL,
+  tokens     INTEGER NOT NULL,
+  label      TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_orgdraw_org
+  ON org_draws (org_id, created_at);
 """
 
 
@@ -793,12 +964,27 @@ class Store:
             self._migrate_registrations()
             self._migrate_credits()
             self._migrate_monitoring()
+            self._migrate_attestations()
             self.db.commit()
 
     @property
     def db_lock(self):
         """Shared lock, so the memory store can guard the same connection."""
         return self._lock
+
+    def _migrate_attestations(self):
+        """sig_alg column on attestations (crypto-agility, P2-5).
+
+        Older databases get the column via ALTER TABLE with the
+        Ed25519 default, which is the only algorithm any attestation
+        minted before the column existed can carry.
+        """
+        cols = {r["name"]
+                for r in self.db.execute("PRAGMA table_info(attestations)")}
+        if "sig_alg" not in cols:
+            self.db.execute(
+                "ALTER TABLE attestations ADD COLUMN sig_alg"
+                " TEXT NOT NULL DEFAULT 'Ed25519'")
 
     def _migrate_api_keys(self):
         """Company-layer columns on api_keys (added in Phase 3).
@@ -931,12 +1117,14 @@ class Store:
         self._write(
             "INSERT INTO attestations (id, subject_type, subject_id, verdict,"
             " scope_json, tested_at, expires_at, findings_summary, claim_hash,"
-            " signature_b64, key_id, anchor_chain, anchor_tx, anchor_hash,"
+            " signature_b64, key_id, sig_alg, anchor_chain, anchor_tx,"
+            " anchor_hash,"
             " anchor_status, revoked, created_at)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (a.id, a.subject_type, a.subject_id, a.verdict,
              json.dumps(a.scope), a.tested_at, a.expires_at,
              a.findings_summary, a.claim_hash, a.signature_b64, a.key_id,
+             a.sig_alg,
              a.anchor_chain, a.anchor_tx, a.anchor_hash, a.anchor_status,
              1 if a.revoked else 0, a.created_at))
 
@@ -1400,6 +1588,179 @@ class Store:
         rows = self._fetchall(
             "SELECT record_json FROM verification_requests"
             " ORDER BY requested_at ASC")
+        return [json.loads(r["record_json"]) for r in rows]
+
+    def add_verification_evidence(self, record, subject_record_id,
+                                  email):
+        """Store the latest signed verification-evidence record
+        for a subject, replacing any earlier submission: a fresh
+        submission is the owner correcting or completing the
+        evidence, and the evaluation always judges the latest.
+        Returns the stored record."""
+        with self._lock:
+            self.db.execute(
+                "INSERT OR REPLACE INTO verification_evidence"
+                " (subject_record_id, evidence_record_id, email_hash,"
+                " submitted_at, record_json) VALUES (?,?,?,?,?)",
+                (subject_record_id, record["record_id"],
+                 registration_email_hash(email),
+                 record["submitted_at"], json.dumps(record)))
+            self.db.commit()
+        return record
+
+    def get_verification_evidence(self, subject_record_id):
+        row = self._fetchone(
+            "SELECT record_json FROM verification_evidence"
+            " WHERE subject_record_id=?", (subject_record_id,))
+        return json.loads(row["record_json"]) if row else None
+
+    def add_verification_evaluation(self, record, subject_record_id):
+        """Store the latest signed evaluation outcome for a
+        subject, replacing any earlier outcome: the owner's status
+        read and NPC's review queue both read the latest state,
+        and the attestation (when one is issued) is the durable
+        verdict record behind it."""
+        with self._lock:
+            self.db.execute(
+                "INSERT OR REPLACE INTO verification_evaluations"
+                " (subject_record_id, evaluation_record_id, state,"
+                " evaluated_at, record_json) VALUES (?,?,?,?,?)",
+                (subject_record_id, record["record_id"],
+                 record["state"], record["evaluated_at"],
+                 json.dumps(record)))
+            self.db.commit()
+        return record
+
+    def get_verification_evaluation(self, subject_record_id):
+        row = self._fetchone(
+            "SELECT record_json FROM verification_evaluations"
+            " WHERE subject_record_id=?", (subject_record_id,))
+        return json.loads(row["record_json"]) if row else None
+
+    def list_verification_evaluations(self, state=None):
+        """Every latest evaluation, oldest first, optionally only
+        one state: NPC's review queue reads state='in_review'."""
+        if state:
+            rows = self._fetchall(
+                "SELECT record_json FROM verification_evaluations"
+                " WHERE state=? ORDER BY evaluated_at ASC",
+                (state,))
+        else:
+            rows = self._fetchall(
+                "SELECT record_json FROM verification_evaluations"
+                " ORDER BY evaluated_at ASC")
+        return [json.loads(r["record_json"]) for r in rows]
+
+    # -- connected agents (Phase 2, 2026-12-14) ---------------------
+
+    def add_connected_challenge(self, record, subject_record_id,
+                                email):
+        """Store the latest ownership challenge for a subject,
+        replacing any earlier one: one live question per agent
+        at a time. Returns the stored record."""
+        with self._lock:
+            self.db.execute(
+                "INSERT OR REPLACE INTO connected_challenges"
+                " (subject_record_id, challenge_record_id,"
+                " email_hash, issued_at, record_json)"
+                " VALUES (?,?,?,?,?)",
+                (subject_record_id, record["record_id"],
+                 registration_email_hash(email),
+                 record["issued_at"], json.dumps(record)))
+            self.db.commit()
+        return record
+
+    def get_connected_challenge(self, subject_record_id):
+        row = self._fetchone(
+            "SELECT record_json FROM connected_challenges"
+            " WHERE subject_record_id=?", (subject_record_id,))
+        return json.loads(row["record_json"]) if row else None
+
+    def add_connected_binding(self, record, subject_record_id):
+        """Store the latest identity binding for a subject: the
+        identity the current ownership proof covered."""
+        with self._lock:
+            self.db.execute(
+                "INSERT OR REPLACE INTO connected_bindings"
+                " (subject_record_id, binding_record_id,"
+                " bound_at, record_json) VALUES (?,?,?,?)",
+                (subject_record_id, record["record_id"],
+                 record["bound_at"], json.dumps(record)))
+            self.db.commit()
+        return record
+
+    def get_connected_binding(self, subject_record_id):
+        row = self._fetchone(
+            "SELECT record_json FROM connected_bindings"
+            " WHERE subject_record_id=?", (subject_record_id,))
+        return json.loads(row["record_json"]) if row else None
+
+    def add_connected_change_event(self, record,
+                                   subject_record_id):
+        """Append an identity change event. Events are facts:
+        they are never replaced or removed by a later event."""
+        with self._lock:
+            self.db.execute(
+                "INSERT OR IGNORE INTO connected_change_events"
+                " (subject_record_id, event_record_id,"
+                " observed_at, record_json) VALUES (?,?,?,?)",
+                (subject_record_id, record["record_id"],
+                 record["observed_at"], json.dumps(record)))
+            self.db.commit()
+        return record
+
+    def list_connected_change_events(self, subject_record_id):
+        rows = self._fetchall(
+            "SELECT record_json FROM connected_change_events"
+            " WHERE subject_record_id=? ORDER BY observed_at ASC",
+            (subject_record_id,))
+        return [json.loads(r["record_json"]) for r in rows]
+
+    def add_media_record(self, record, subject_record_id, email):
+        """Append a signed media record. Media records are
+        declarations: they are never replaced or removed. A
+        correction is a new record whose declaration names the
+        record it supersedes."""
+        with self._lock:
+            self.db.execute(
+                "INSERT OR IGNORE INTO media_records"
+                " (subject_record_id, media_record_id,"
+                " fingerprint, email_hash, declared_at,"
+                " record_json) VALUES (?,?,?,?,?,?)",
+                (subject_record_id, record["record_id"],
+                 (record.get("media") or {}).get("fingerprint")
+                 or "",
+                 registration_email_hash(email),
+                 record["declared_at"], json.dumps(record)))
+            self.db.commit()
+        return record
+
+    def get_media_record(self, subject_record_id):
+        """The latest media record for a subject, by insertion
+        order (declaration order), or None."""
+        row = self._fetchone(
+            "SELECT record_json FROM media_records"
+            " WHERE subject_record_id=?"
+            " ORDER BY rowid DESC LIMIT 1", (subject_record_id,))
+        return json.loads(row["record_json"]) if row else None
+
+    def list_media_records(self, subject_record_id):
+        """Every media record for a subject, oldest first: the
+        declaration history, originals untouched."""
+        rows = self._fetchall(
+            "SELECT record_json FROM media_records"
+            " WHERE subject_record_id=? ORDER BY rowid ASC",
+            (subject_record_id,))
+        return [json.loads(r["record_json"]) for r in rows]
+
+    def find_media_records_by_fingerprint(self, fingerprint):
+        """Every media record, on any subject, whose file
+        carries this fingerprint: the prior-record conflict
+        check's raw material."""
+        rows = self._fetchall(
+            "SELECT record_json FROM media_records"
+            " WHERE fingerprint=? ORDER BY rowid ASC",
+            (fingerprint,))
         return [json.loads(r["record_json"]) for r in rows]
 
     def record_verification_request_attempt(self, record_id, email,
@@ -2808,6 +3169,70 @@ class Store:
                     (code_hash,)))
             return self._augment_credit_row(row, now)
 
+    # -- hosted model calls (npc_verify.hosted_models) ----------------
+    # The $NPC-granular half of the credit ledger: hosted calls
+    # record their exact cost here, and settle into the ledger's
+    # whole units through consume_credit (the service computes
+    # the owed difference; see credits.hosted_units_for_total).
+
+    def add_hosted_model_call(self, code_hash, call):
+        """Record one hosted model call under a ledger row.
+        Returns True when the row landed, False when this call
+        id was already recorded (a replay records nothing
+        twice)."""
+        with self._lock:
+            try:
+                self.db.execute(
+                    "INSERT INTO hosted_model_calls (call_id,"
+                    " code_hash, provider, model, tokens_in,"
+                    " cached_tokens_in, tokens_out,"
+                    " usage_estimated, cost_npc, units_charged,"
+                    " created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    (call["call_id"], code_hash, call["provider"],
+                     call["model"], int(call.get("tokens_in") or 0),
+                     int(call.get("cached_tokens_in") or 0),
+                     int(call.get("tokens_out") or 0),
+                     1 if call.get("usage_estimated") else 0,
+                     int(call.get("cost_npc") or 0),
+                     int(call.get("units_charged") or 0),
+                     call["created_at"]))
+            except Exception:
+                self.db.rollback()
+                return False
+            self.db.commit()
+            return True
+
+    def update_hosted_model_call_units(self, code_hash, call_id,
+                                       units_charged):
+        """Stamp the whole ledger units one recorded call's
+        settlement landed (the service settles after recording,
+        so the row lands first with zero and is stamped here).
+        code_hash is accepted for contract parity with the
+        DynamoDB store, whose rows are keyed by it."""
+        with self._lock:
+            self.db.execute(
+                "UPDATE hosted_model_calls SET units_charged=?"
+                " WHERE call_id=?",
+                (int(units_charged or 0), call_id))
+            self.db.commit()
+
+    def hosted_model_usage(self, code_hash):
+        """A ledger row's hosted totals: call count, the exact
+        lifetime cost in $NPC, and the whole units settled into
+        the ledger so far. An unseen row reads zeros."""
+        row = self._fetchone(
+            "SELECT COUNT(*) AS calls,"
+            " COALESCE(SUM(cost_npc), 0) AS total_cost_npc,"
+            " COALESCE(SUM(units_charged), 0) AS settled_units"
+            " FROM hosted_model_calls WHERE code_hash=?",
+            (code_hash,))
+        if row is None:
+            return {"calls": 0, "total_cost_npc": 0,
+                    "settled_units": 0}
+        return {"calls": row["calls"],
+                "total_cost_npc": row["total_cost_npc"],
+                "settled_units": row["settled_units"]}
+
     def consume_credit(self, code_hash, image_identity, claim_hash,
                        charge_id, now, kind="standard",
                        hourly_limit=None, amount=1):
@@ -3462,6 +3887,165 @@ class Store:
             "SELECT * FROM account_events WHERE account_id=?"
             " ORDER BY created_at DESC, event_id DESC LIMIT ?",
             (account_id, int(limit)))
+
+    # -- organizations (org server layer, 2026-12-12) ----------------
+    # The org tables of the schema above. Every list method takes
+    # its org_id and filters on it here, in the store, so the
+    # partition between companies is enforced at the lowest layer
+    # that can enforce it and no caller can forget the scope.
+
+    def add_org(self, row) -> bool:
+        with self._lock:
+            cur = self.db.execute(
+                "INSERT OR IGNORE INTO orgs"
+                " (org_id, name, tier, instance_id, owner_account_id,"
+                " pool_period, revision, created_at, updated_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?)",
+                (row["org_id"], row["name"],
+                 row.get("tier", "business"), row.get("instance_id", ""),
+                 row["owner_account_id"], row.get("pool_period", ""),
+                 int(row.get("revision", 1)), row["created_at"],
+                 row["updated_at"]))
+            self.db.commit()
+            return cur.rowcount > 0
+
+    def get_org(self, org_id):
+        return self._fetchone(
+            "SELECT * FROM orgs WHERE org_id=?", (org_id,))
+
+    def update_org(self, row) -> None:
+        with self._lock:
+            self.db.execute(
+                "UPDATE orgs SET name=?, tier=?, instance_id=?,"
+                " owner_account_id=?, pool_period=?, revision=?,"
+                " updated_at=? WHERE org_id=?",
+                (row["name"], row.get("tier", "business"),
+                 row.get("instance_id", ""), row["owner_account_id"],
+                 row.get("pool_period", ""), int(row.get("revision", 1)),
+                 row["updated_at"], row["org_id"]))
+            self.db.commit()
+
+    def add_org_membership(self, row) -> bool:
+        with self._lock:
+            cur = self.db.execute(
+                "INSERT OR IGNORE INTO org_memberships"
+                " (grant_id, org_id, account_id, level, level_name,"
+                " status, granted_by, granted_at, revoked_at,"
+                " revoked_by, signature, key_id, revoked_signature,"
+                " revoked_key_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (row["grant_id"], row["org_id"], row["account_id"],
+                 int(row.get("level", 20)),
+                 row.get("level_name", "member"),
+                 row.get("status", "active"), row.get("granted_by", ""),
+                 row["granted_at"], row.get("revoked_at", ""),
+                 row.get("revoked_by", ""), row.get("signature", ""),
+                 row.get("key_id", ""), row.get("revoked_signature", ""),
+                 row.get("revoked_key_id", "")))
+            self.db.commit()
+            return cur.rowcount > 0
+
+    def get_org_membership(self, grant_id):
+        return self._fetchone(
+            "SELECT * FROM org_memberships WHERE grant_id=?",
+            (grant_id,))
+
+    def update_org_membership(self, row) -> None:
+        with self._lock:
+            self.db.execute(
+                "UPDATE org_memberships SET level=?, level_name=?,"
+                " status=?, granted_by=?, granted_at=?, revoked_at=?,"
+                " revoked_by=?, signature=?, key_id=?,"
+                " revoked_signature=?, revoked_key_id=?"
+                " WHERE grant_id=?",
+                (int(row.get("level", 20)),
+                 row.get("level_name", "member"),
+                 row.get("status", "active"),
+                 row.get("granted_by", ""), row.get("granted_at", ""),
+                 row.get("revoked_at", ""),
+                 row.get("revoked_by", ""), row.get("signature", ""),
+                 row.get("key_id", ""), row.get("revoked_signature", ""),
+                 row.get("revoked_key_id", ""), row["grant_id"]))
+            self.db.commit()
+
+    def list_org_memberships(self, org_id):
+        return self._fetchall(
+            "SELECT * FROM org_memberships WHERE org_id=?"
+            " ORDER BY granted_at ASC, grant_id ASC", (org_id,))
+
+    def list_org_memberships_for_account(self, account_id):
+        return self._fetchall(
+            "SELECT * FROM org_memberships WHERE account_id=?"
+            " ORDER BY granted_at ASC, grant_id ASC", (account_id,))
+
+    def add_org_brain_entry(self, row) -> bool:
+        with self._lock:
+            cur = self.db.execute(
+                "INSERT OR IGNORE INTO org_brain"
+                " (entry_id, org_id, text, filed_by, added_by,"
+                " min_level, source_json, created_at)"
+                " VALUES (?,?,?,?,?,?,?,?)",
+                (row["entry_id"], row["org_id"], row["text"],
+                 row["filed_by"], row.get("added_by", ""),
+                 int(row.get("min_level", 20)),
+                 row.get("source_json", "{}"), row["created_at"]))
+            self.db.commit()
+            return cur.rowcount > 0
+
+    def list_org_brain(self, org_id):
+        return self._fetchall(
+            "SELECT * FROM org_brain WHERE org_id=?"
+            " ORDER BY created_at DESC, entry_id DESC", (org_id,))
+
+    def add_org_review(self, row) -> bool:
+        with self._lock:
+            cur = self.db.execute(
+                "INSERT OR IGNORE INTO org_reviews"
+                " (review_id, org_id, subject_account_id, engagement,"
+                " text, issued_by, issued_at, reply_json, disclosure,"
+                " signature, key_id) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (row["review_id"], row["org_id"],
+                 row["subject_account_id"], row.get("engagement", ""),
+                 row["text"], row.get("issued_by", ""), row["issued_at"],
+                 row.get("reply_json", ""),
+                 row.get("disclosure", "hidden"),
+                 row.get("signature", ""), row.get("key_id", "")))
+            self.db.commit()
+            return cur.rowcount > 0
+
+    def list_org_reviews(self, org_id):
+        return self._fetchall(
+            "SELECT * FROM org_reviews WHERE org_id=?"
+            " ORDER BY issued_at DESC, review_id DESC", (org_id,))
+
+    def update_org_review(self, row) -> None:
+        with self._lock:
+            self.db.execute(
+                "UPDATE org_reviews SET engagement=?, text=?,"
+                " reply_json=?, disclosure=?, signature=?, key_id=?"
+                " WHERE review_id=?",
+                (row.get("engagement", ""), row["text"],
+                 row.get("reply_json", ""),
+                 row.get("disclosure", "hidden"),
+                 row.get("signature", ""), row.get("key_id", ""),
+                 row["review_id"]))
+            self.db.commit()
+
+    def add_org_draw(self, row) -> bool:
+        with self._lock:
+            cur = self.db.execute(
+                "INSERT OR IGNORE INTO org_draws"
+                " (draw_id, org_id, account_id, tokens, label,"
+                " created_at) VALUES (?,?,?,?,?,?)",
+                (row["draw_id"], row["org_id"], row["account_id"],
+                 int(row["tokens"]), row.get("label", ""),
+                 row["created_at"]))
+            self.db.commit()
+            return cur.rowcount > 0
+
+    def list_org_draws(self, org_id):
+        return self._fetchall(
+            "SELECT * FROM org_draws WHERE org_id=?"
+            " ORDER BY created_at DESC, draw_id DESC", (org_id,))
 
 
 def make_store(path: str):

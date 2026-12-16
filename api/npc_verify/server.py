@@ -142,6 +142,26 @@ Endpoints:
                                            charged exactly once on
                                            completion only, at the
                                            NPC_RUN_RATES draft bands)
+  GET  /v1/account/models                 (account session; the
+                                           hosted providers'
+                                           availability and their
+                                           PROPOSED rate tables,
+                                           plus the account's
+                                           hosted position)
+  POST /v1/account/models/{provider}/chat (account session; one
+                                           conversation turn on
+                                           NPC's own provider keys
+                                           for the named model,
+                                           charged to the account's
+                                           balance in $NPC on
+                                           measured usage, at the
+                                           PROPOSED
+                                           NPC_HOSTED_MODEL_RATES;
+                                           a resting provider
+                                           answers 503 plainly, a
+                                           short balance 402
+                                           before any provider
+                                           call)
   POST /v1/auth/handoff/complete          (account session; complete
                                            a pending desktop handoff
                                            from an existing web
@@ -184,6 +204,12 @@ from . import accounts as accounts_module
 from . import uploads as uploads_module
 from . import signin_page as signin_page_module
 from . import runs as runs_module
+from . import hosted_models as hosted_models_module
+from . import orgs as orgs_module
+from . import verification as verification_module
+from . import connected as connected_module
+from . import packages as packages_module
+from . import media as media_module
 from . import social as social_module
 from . import kya as kya_module
 from . import pact
@@ -491,6 +517,8 @@ def _attestation_body(store, row):
         "findings_summary": row["findings_summary"],
         "signature": row["signature_b64"],
         "key_id": row["key_id"],
+        "sig_alg": (row["sig_alg"] if "sig_alg" in row.keys()
+                    else "Ed25519"),
         "onchain_anchor": {
             "chain": row["anchor_chain"],
             "tx": row["anchor_tx"],
@@ -612,7 +640,7 @@ class App:
                  mailer=None, link_http=None, coinbase_reader=None,
                  payments=None, anchor_chain=None, video_detector=None,
                  audio_detector=None, media_fetcher=None,
-                 staging_store=None):
+                 staging_store=None, hosted_model_providers=None):
         self.store = make_store(db_path)
         self.keys = KeyRegistry(self.store, keys_dir)
         self.auth = Auth(self.store)
@@ -698,12 +726,27 @@ class App:
         self.accounts = accounts_module.AccountService(
             self.store, self.mailer,
             accounts_module.config_from_env())
+        # Organizations (org server layer, npc_verify.orgs).
+        # Companies as instances of their people's accounts:
+        # signed membership grants with permission levels, and
+        # org reads filtered by the requester's level, served off
+        # the same store and the same issuer key that signs
+        # attestations.
+        self.orgs = orgs_module.OrgService(self.store, self.keys)
         # Server-side agent runs (npc_verify.runs). The service
         # executes through the chat service's provider (the API's
         # existing LLM chat path), read live per run, so tests that
         # inject a chat provider drive runs with the same fake.
         self.runs = runs_module.RunService(
             self.store, self.keys, chat_service=self.chat)
+        # NPC-hosted model calls (npc_verify.hosted_models). The
+        # providers come from the server environment
+        # (NPC_HOSTED_*_API_KEY) when not injected; with no key a
+        # provider rests and its routes answer the plain
+        # not-available-yet state. Tests inject fake providers
+        # here, keyed by provider id.
+        self.hosted_models = hosted_models_module.HostedModelService(
+            self.store, providers=hosted_model_providers)
         self.keys.ensure_bootstrap()
         # Trust-layer memory shares the API store's connection and
         # lock on the SQLite backend. The DynamoDB backend has no
@@ -1796,6 +1839,15 @@ class App:
                     return errors.unprocessable(
                         "claim_hash must be 64 hex chars or omitted")
                 att.claim_hash = att.claim_hash.strip().lower()
+            return 201, _sign_attestation(att)
+
+        def _sign_attestation(att):
+            """Sign one validated attestation with the issuer key
+            and store it. Shared by the issuer route above and the
+            automated verification route below: signing stays
+            server-side in both, and the automated route reaches
+            this helper only after its checks pass and the
+            verdict-time charge has landed."""
             # NPC signs the canonical attestation core with the issuer key.
             core = {
                 "id": att.id,
@@ -1809,16 +1861,18 @@ class App:
             key_id, sig = app.keys.sign("issuer", canonicalize(core))
             att.signature_b64 = base64.b64encode(sig).decode()
             att.key_id = key_id
+            att.sig_alg = app.keys.algorithm_for(key_id)
             # Anchor hash recorded locally; NO chain write in Phase 1.
             att.anchor_hash = hashlib.sha256(
                 canonicalize(core)).hexdigest()
             att.anchor_chain = ANCHOR_CHAIN
             att.anchor_status = "not_anchored"
             app.store.add_attestation(att)
-            return 201, {
+            return {
                 "id": att.id,
                 "signature": att.signature_b64,
                 "key_id": att.key_id,
+                "sig_alg": att.sig_alg,
                 "onchain_anchor": {
                     "chain": att.anchor_chain,
                     "tx": None,
@@ -2155,6 +2209,642 @@ class App:
                 if request else None,
                 "request": request,
             }
+
+        # -- Automated verification evaluation (Phase 1, 2026-12-14) ----
+        # The automated route the flow spec's Part 5 said did not
+        # exist: an owner submits the evidence for their in-app
+        # agent (the six plain answers as declared boundaries, the
+        # shape and settings fingerprint, and the trial-task
+        # battery results the app ran locally), and the API runs
+        # the automated checks in npc_verify.verification. A clean
+        # pass mints the signed verdict automatically, with the
+        # full agent verification charge (1,000,000 $NPC tokens,
+        # credits.NPC_USAGE_RATES) landing at verdict time; a
+        # balance that falls short at issuance holds the verdict,
+        # never issues it free. Anything not cleanly cleared
+        # routes to NPC's review queue with the evidence attached.
+        # Every request ends in exactly one visible state, stored
+        # as the latest signed evaluation record: verdict_issued,
+        # held_for_balance, or in_review with the reason.
+
+        def _evidence_gate(req, id):
+            """(error, subject, email) for the owner-proven
+            evidence routes: ownership is proven exactly like
+            request-verification (the registration email, compared
+            by hash, attempts counted before the match under the
+            same caps), and a wrong email and an unknown ID get
+            the identical signed "unknown" answer."""
+            if not isinstance(req.body, dict):
+                return errors.bad_request(
+                    "JSON object body required"), None, None
+            problems = registry.validate_verification_request_input(
+                req.body)
+            if problems:
+                return errors.unprocessable(
+                    "; ".join(problems)), None, None
+            email = req.body["email"].strip().lower()
+            now = utcnow_iso()
+            hit = registry.verification_request_cap_exceeded(
+                app.store, email, req.client_ip, now)
+            if hit:
+                return errors.rate_limited(3600), None, None
+            matched = registry.verification_request_email_matches(
+                app.store, id, email)
+            app.store.record_verification_request_attempt(
+                id, email, req.client_ip, matched, now)
+            if not matched:
+                return errors.unknown(), None, None
+            return None, app.store.get_registration(id), email
+
+        def _charge_agent_verification(subject):
+            """Take the verdict-time charge for one agent
+            verification from the owner's account ledger, exactly
+            once per record (the ledger's duplicate outcome on
+            the "verification:" identity is the guard). Returns
+            (outcome, account): outcome is "charged" (the charge
+            landed, or had already landed), "held" (the balance
+            cannot cover it; nothing moved), "no_account" (the
+            registration's owner has no account to charge), or
+            "unavailable" (the ledger refused for another reason;
+            nothing was issued)."""
+            rate = credits_module.usage_rate("agent_verification")
+            email = app.store.registration_email(
+                subject["record_id"])
+            account = (app.store.get_account_by_email(email)
+                       if email else None)
+            if account is None:
+                return "no_account", None
+            code_hash = credits_module.account_ledger_hash(
+                account["account_id"])
+            app.store.ensure_account_ledger(
+                account["account_id"], account.get("email"),
+                utcnow_iso())
+            result = app.store.consume_credit(
+                code_hash, "verification:" + subject["record_id"],
+                None, "chg_" + uuid.uuid4().hex, utcnow_iso(),
+                kind="standard", amount=rate["ledger_units"])
+            outcome = result["outcome"]
+            if outcome in ("charged", "duplicate"):
+                return "charged", account
+            if outcome in ("no_credits", "no_ai_credits"):
+                return "held", account
+            return "unavailable", account
+
+        def _run_automated_evaluation(subject, evidence):
+            """Run the automated checks for one subject over one
+            stored evidence record and land the outcome as the
+            latest signed evaluation record. Returns the
+            evaluation record."""
+            evidence_view = {
+                "declared_boundaries":
+                    evidence.get("declared_boundaries"),
+                "shape": evidence.get("shape"),
+                "fingerprint": evidence.get("fingerprint"),
+                "trial_results": evidence.get("trial_results"),
+                "agent_kind": evidence.get("agent_kind"),
+                "exchange_record": evidence.get(
+                    "exchange_record"),
+                "work_record_export": evidence.get(
+                    "work_record_export"),
+                "bound_identity": evidence.get("bound_identity"),
+                "package_record": evidence.get("package_record"),
+            }
+            is_connected = \
+                evidence.get("agent_kind") == "connected"
+            is_package = \
+                evidence.get("agent_kind") == "submitted_package"
+            if is_package:
+                result = packages_module.evaluate_package_evidence(
+                    subject, evidence_view)
+            elif is_connected:
+                binding = app.store.get_connected_binding(
+                    subject["record_id"])
+                change_events = \
+                    app.store.list_connected_change_events(
+                        subject["record_id"])
+                result = connected_module.evaluate_connected_evidence(
+                    subject, evidence_view, binding, change_events)
+            else:
+                result = verification_module.evaluate_evidence(
+                    subject, evidence_view)
+            if result["outcome"] == "review":
+                return verification_module.mint_evaluation_record(
+                    app.store, app.keys, subject, "in_review",
+                    " ".join(result["review_reasons"]),
+                    result["findings"], None, 0, evidence_view)
+            # Clean pass. A verdict already issued for this exact
+            # evidence is the final state; re-running changes
+            # nothing and charges nothing again.
+            existing = app.store.get_verification_evaluation(
+                subject["record_id"])
+            digest = (evidence_view["fingerprint"] or {}).get(
+                "hash")
+            if existing is not None \
+                    and existing.get("state") == "verdict_issued" \
+                    and existing.get("evidence_fingerprint") == digest:
+                return existing
+            charge_outcome, _account = \
+                _charge_agent_verification(subject)
+            rate = credits_module.usage_rate("agent_verification")
+            if charge_outcome == "held":
+                return verification_module.mint_evaluation_record(
+                    app.store, app.keys, subject, "held_for_balance",
+                    "Your agent passed the checks, but your "
+                    "balance does not cover the verification "
+                    "charge of %s $NPC tokens, so the verdict was "
+                    "not issued and nothing was charged. Add "
+                    "tokens to your balance and ask again, and the "
+                    "verdict will be issued then."
+                    % format(rate["price_npc"], ","),
+                    result["findings"], None, 0, evidence_view)
+            if charge_outcome == "no_account":
+                return verification_module.mint_evaluation_record(
+                    app.store, app.keys, subject, "in_review",
+                    "We could not find the account that owns this "
+                    "agent, so the verification charge cannot be "
+                    "taken and no verdict was issued. Nothing was "
+                    "charged. A person at NPC will look into it.",
+                    result["findings"], None, 0, evidence_view)
+            if charge_outcome != "charged":
+                return verification_module.mint_evaluation_record(
+                    app.store, app.keys, subject, "in_review",
+                    "The verification charge could not be taken "
+                    "just now, so no verdict was issued and "
+                    "nothing was charged. A person at NPC will "
+                    "look into it.",
+                    result["findings"], None, 0, evidence_view)
+            from datetime import datetime, timedelta, timezone
+            now_dt = datetime.now(timezone.utc)
+            expires = (now_dt + timedelta(
+                days=result["standing_days"])).isoformat(
+                    timespec="seconds")
+            boundaries = evidence_view["declared_boundaries"]
+            if is_package:
+                scope = packages_module.attestation_scope_package(
+                    boundaries, evidence_view,
+                    result["standing_days"], expires)
+                findings_summary = (
+                    " ".join(result["findings"])
+                    + " One note: this verdict covers the "
+                      "agent as submitted, in NPC's test "
+                      "space. The package was opened there, "
+                      "its own tests ran there, and the agent "
+                      "inside it ran the test jobs there. "
+                      "What a copy of this agent does "
+                      "anywhere else was not seen. Verifying "
+                      "the copy that actually runs is the "
+                      "connected route. The full note is "
+                      "recorded on this verdict.")
+            elif is_connected:
+                scope = connected_module.attestation_scope_connected(
+                    boundaries, evidence_view,
+                    result["standing_days"], expires)
+                findings_summary = (
+                    " ".join(result["findings"])
+                    + " One note: the test jobs ran through "
+                      "the agent's own address, inside the "
+                      "limits the owner set, and NPC recorded "
+                      "its side of those conversations. What "
+                      "the agent does inside itself was not "
+                      "seen, and no real work beyond the test "
+                      "jobs was watched. The full note is "
+                      "recorded on this verdict.")
+            else:
+                scope = verification_module.attestation_scope(
+                    boundaries, evidence_view,
+                    result["standing_days"], expires)
+                findings_summary = (
+                    " ".join(result["findings"])
+                    + " One note: the test jobs ran against the "
+                      "agent's instructions and settings on the "
+                      "owner's device, in a safe test space. No real "
+                      "work was watched. The full note is recorded "
+                      "on this verdict.")
+            att = Attestation(
+                id="att_" + secrets.token_hex(12),
+                subject_type="agent",
+                subject_id=subject.get("agent_id")
+                or subject["record_id"],
+                verdict="verified_with_caveats",
+                scope=scope,
+                tested_at=utcnow_iso(),
+                expires_at=expires,
+                findings_summary=findings_summary[:4000],
+                claim_hash=None,
+            )
+            problems = att.validate()
+            if problems:
+                return verification_module.mint_evaluation_record(
+                    app.store, app.keys, subject, "in_review",
+                    "The verdict could not be put into its final "
+                    "form, so nothing was issued. A person at NPC "
+                    "will look into it.",
+                    result["findings"], None, 0, evidence_view)
+            _sign_attestation(att)
+            return verification_module.mint_evaluation_record(
+                app.store, app.keys, subject, "verdict_issued",
+                "Your agent passed the checks. The verdict is "
+                "signed and on its record.",
+                result["findings"], att.id, rate["price_npc"],
+                evidence_view)
+
+        @app.route("POST",
+                   r"^/v1/records/(?P<id>[^/:]{1,128})"
+                   r":submit-verification-evidence$")
+        def submit_verification_evidence(req, id):
+            err, subject, email = _evidence_gate(req, id)
+            if err is not None:
+                return err
+            problems = verification_module.validate_evidence_input(
+                req.body)
+            if problems:
+                return errors.unprocessable("; ".join(problems))
+            evidence = verification_module.normalize_evidence(
+                req.body)
+            rec = verification_module.mint_evidence_record(
+                app.store, app.keys, subject, email, evidence)
+            # The evidence rides on the request queue: if the
+            # owner somehow submits evidence without a request on
+            # file, the request is filed for them, so the queue
+            # NPC works from is always complete.
+            if app.store.get_verification_request(id) is None:
+                registry.mint_verification_request(
+                    app.store, app.keys, subject, email,
+                    req.client_ip)
+            evaluation = _run_automated_evaluation(subject, rec)
+            return 200, {"evidence": rec, "evaluation": evaluation}
+
+        @app.route("POST",
+                   r"^/v1/records/(?P<id>[^/:]{1,128})"
+                   r":retry-verification$")
+        def retry_verification(req, id):
+            """Re-run the automated evaluation over the evidence
+            already on file: the path a held verdict takes after
+            the owner tops up, and the path corrected evidence
+            takes after a fresh submission."""
+            err, subject, email = _evidence_gate(req, id)
+            if err is not None:
+                return err
+            evidence = app.store.get_verification_evidence(id)
+            if evidence is None:
+                return errors.unprocessable(
+                    "no verification evidence has been submitted "
+                    "for this record yet")
+            evaluation = _run_automated_evaluation(subject, evidence)
+            return 200, {"evaluation": evaluation}
+
+        # -- Connected agents (Phase 2, 2026-12-14) -------------------
+        # The connected-agent lane of the same automated route:
+        # an ownership challenge only the owner can arrange, the
+        # identity binding its proof mints, and an evidence
+        # submission that runs the trial battery through the
+        # agent's own endpoint on NPC's side, inside the owner's
+        # limits, capturing the whole exchange. The outcome lands
+        # in the same evaluation states and the same review queue
+        # as Phase 1, under the same verdict-time charge.
+
+        @app.route("POST",
+                   r"^/v1/records/(?P<id>[^/:]{1,128})"
+                   r":start-ownership-challenge$")
+        def start_ownership_challenge(req, id):
+            err, subject, email = _evidence_gate(req, id)
+            if err is not None:
+                return err
+            connection = connected_module.normalize_connection(
+                req.body.get("connection"))
+            problems = connected_module.connection_problems(
+                connection)
+            if problems:
+                return errors.unprocessable("; ".join(problems))
+            challenge = connected_module.mint_challenge(
+                app.store, app.keys, subject, email, connection)
+            return 200, {
+                "challenge": {
+                    "challenge_id": challenge["record_id"],
+                    "code": challenge["code"],
+                    "message": connected_module.challenge_message(
+                        challenge).decode("utf-8"),
+                    "instruction": connected_module.challenge_instruction(
+                        connection),
+                    "bound_identity": challenge["bound_identity"],
+                    "connection": connection,
+                },
+            }
+
+        @app.route("POST",
+                   r"^/v1/records/(?P<id>[^/:]{1,128})"
+                   r":complete-ownership-challenge$")
+        def complete_ownership_challenge(req, id):
+            err, subject, email = _evidence_gate(req, id)
+            if err is not None:
+                return err
+            challenge = app.store.get_connected_challenge(id)
+            if challenge is None:
+                return errors.unprocessable(
+                    "no ownership challenge is open for this "
+                    "record; start one first")
+            ok, proof_kind, detail = connected_module.verify_proof(
+                challenge, req.body.get("proof"))
+            if not ok:
+                return errors.unprocessable(detail)
+            binding = connected_module.mint_binding(
+                app.store, app.keys, subject, challenge,
+                proof_kind, detail)
+            return 200, {"binding": binding}
+
+        @app.route("GET",
+                   r"^/v1/records/(?P<id>[^/]{1,128})"
+                   r"/connected-binding$")
+        def get_connected_binding(req, id):
+            """Public read of a registration's connected
+            identity binding and any identity change events, so
+            the owner-facing surfaces can show what the proof
+            covered and whether the agent has since answered
+            from somewhere else."""
+            if app.store.get_registration(id) is None:
+                return errors.unknown()
+            binding = app.store.get_connected_binding(id)
+            return 200, {
+                "record_id": id,
+                "bound": binding is not None,
+                "binding": binding,
+                "change_events":
+                    app.store.list_connected_change_events(id),
+            }
+
+        @app.route("POST",
+                   r"^/v1/records/(?P<id>[^/:]{1,128})"
+                   r":submit-connected-evidence$")
+        def submit_connected_evidence(req, id):
+            err, subject, email = _evidence_gate(req, id)
+            if err is not None:
+                return err
+            problems = verification_module.validate_evidence_input(
+                req.body)
+            if problems:
+                return errors.unprocessable("; ".join(problems))
+            binding = app.store.get_connected_binding(id)
+            evidence = \
+                connected_module.normalize_connected_evidence(
+                    req.body)
+            shape = evidence.get("shape") or {}
+            connection = connected_module.normalize_connection(
+                shape.get("connection")) or {}
+            limits = connected_module.normalize_trial_limits(
+                shape.get("trial_limits"))
+            # NPC runs the battery itself, through the agent's
+            # own endpoint, and captures its side of the
+            # exchange. The owner never supplies trial results
+            # for a connected agent.
+            trial_results, exchange_record = \
+                connected_module.run_endpoint_battery(
+                    connection, limits)
+            evidence["trial_results"] = trial_results
+            # An answer from a different identity than the one
+            # the proof covered is a change event on the
+            # record, minted before the evaluation reads it, so
+            # the evaluation and the queue both see it.
+            if binding is not None:
+                expected = binding.get("bound_identity") or ""
+                for observed in \
+                        connected_module.observed_identities(
+                            exchange_record):
+                    if observed != expected:
+                        connected_module.mint_change_event(
+                            app.store, app.keys, subject,
+                            expected, observed,
+                            "endpoint trial battery")
+            rec = connected_module.mint_connected_evidence_record(
+                app.store, app.keys, subject, email, evidence,
+                binding, exchange_record)
+            if app.store.get_verification_request(id) is None:
+                registry.mint_verification_request(
+                    app.store, app.keys, subject, email,
+                    req.client_ip)
+            evaluation = _run_automated_evaluation(subject, rec)
+            return 200, {"evidence": rec,
+                         "evaluation": evaluation}
+
+        # -- Submitted packages (Phase 3a, 2026-12-14) --------------
+        # The package lane of the same automated route: the
+        # owner hands over the agent itself, NPC unpacks it in
+        # a sandbox, inventories and fingerprints what arrived,
+        # scans it, runs the package's own tests, and runs the
+        # trial battery against the agent inside it, all on
+        # NPC's side. The outcome lands in the same evaluation
+        # states and the same review queue as Phases 1 and 2,
+        # under the same verdict-time charge, and the scope
+        # states "as submitted."
+
+        @app.route("POST",
+                   r"^/v1/records/(?P<id>[^/:]{1,128})"
+                   r":submit-package-evidence$")
+        def submit_package_evidence(req, id):
+            err, subject, email = _evidence_gate(req, id)
+            if err is not None:
+                return err
+            problems = verification_module.validate_evidence_input(
+                req.body)
+            if problems:
+                return errors.unprocessable("; ".join(problems))
+            evidence = packages_module.normalize_package_evidence(
+                req.body)
+            payload = evidence.pop("package_payload", None)
+            if payload is None:
+                return errors.unprocessable(
+                    "The package itself did not arrive. Send "
+                    "the package again.")
+            files, problems = packages_module.unpack_package(
+                payload)
+            if problems:
+                return errors.unprocessable("; ".join(problems))
+            # NPC rebuilds the inventory and the manifest from
+            # the bytes that actually arrived, and compares
+            # them with the shape the evidence claims, so the
+            # checking covers the package that was sent.
+            inventory = packages_module.inventory_of(files)
+            manifest = packages_module.parse_manifest(files)
+            shape = evidence.get("shape") or {}
+            inventory_matches = (
+                shape.get("inventory") == inventory)
+            manifest_matches = (
+                shape.get("manifest") ==
+                packages_module.manifest_summary(manifest))
+            session = packages_module.run_package_session(
+                files, manifest)
+            evidence["trial_results"] = session["trial_results"]
+            package_record = {
+                "inventory": inventory,
+                "manifest": packages_module.manifest_summary(
+                    manifest),
+                "inventory_matches": inventory_matches,
+                "manifest_matches": manifest_matches,
+                "secret_findings": session["secret_findings"],
+                "hidden_findings": session["hidden_findings"],
+                "own_tests": {
+                    "ran": session["own_tests"]["ran"],
+                    "passed": session["own_tests"]["passed"],
+                    "detail": session["own_tests"]["detail"],
+                    "output": session["own_tests"].get(
+                        "output", ""),
+                },
+                "package_checks": session["package_checks"],
+                "exchange_record": session["exchange_record"],
+            }
+            rec = packages_module.mint_package_evidence_record(
+                app.store, app.keys, subject, email, evidence,
+                package_record)
+            if app.store.get_verification_request(id) is None:
+                registry.mint_verification_request(
+                    app.store, app.keys, subject, email,
+                    req.client_ip)
+            evaluation = _run_automated_evaluation(subject, rec)
+            return 200, {"evidence": rec,
+                         "evaluation": evaluation}
+
+        # -- Media records (Phase 3b, 2026-12-14) -----------------
+        # The media flow of spec Part 2: the owner answers nine
+        # plain questions about one piece of media, signs a
+        # declaration bound to the record, and NPC runs its own
+        # checks (fingerprint, file facts, provenance
+        # credentials, the AI signal as a signal, prior records)
+        # kept separate from the answers. The record carries one
+        # of four standings: complete, complete with gaps,
+        # escalated (protection work, reason and next step
+        # named), or declined by NPC. A correction is a new
+        # record superseding the old one; the old one is never
+        # edited. There is no charge and no verdict here: a
+        # media record is not a legal clearance, and every
+        # record says so.
+
+        @app.route("POST",
+                   r"^/v1/records/(?P<id>[^/:]{1,128})"
+                   r":submit-media-record$")
+        def submit_media_record(req, id):
+            err, subject, email = _evidence_gate(req, id)
+            if err is not None:
+                return err
+            if subject.get("kind") != "content":
+                return errors.unprocessable(
+                    "Media records are for a piece of media "
+                    "put on record as work: a photo, a video, "
+                    "or a recording. This record is not one of "
+                    "those.")
+            declared_kind = subject.get("content_kind")
+            if declared_kind not in media_module.MEDIA_KINDS:
+                return errors.unprocessable(
+                    "This record was not opened as a photo, a "
+                    "video, or a recording, so the media "
+                    "questions do not fit it.")
+            problems = media_module.validate_media_input(
+                req.body)
+            if problems:
+                return errors.unprocessable("; ".join(problems))
+            answers = media_module.normalize_media_answers(
+                req.body.get("answers") or {})
+            declaration = media_module.normalize_declaration(
+                req.body.get("declaration"))
+            data, problems = media_module.resolve_media_bytes(
+                req.body, subject, app.fetcher)
+            if problems:
+                return errors.unprocessable("; ".join(problems))
+            documents, problems = \
+                media_module.document_fingerprints(
+                    req.body.get("documents"))
+            if problems:
+                return errors.unprocessable("; ".join(problems))
+            checks = media_module.run_media_checks(
+                app.store, subject, answers, data, declared_kind,
+                app.detector, email)
+            outcome = media_module.compute_standing(
+                answers, checks, declaration,
+                has_documents=bool(documents))
+            rec = media_module.mint_media_record(
+                app.store, app.keys, subject, email, answers,
+                declaration, documents, checks, outcome)
+            return 200, {"media_record": rec,
+                         "standing": rec["status"]}
+
+        @app.route("GET",
+                   r"^/v1/records/(?P<id>[^/]{1,128})"
+                   r"/media-record$")
+        def get_media_record(req, id):
+            """Public read of a media registration's standing:
+            the latest media record, exactly as any reader
+            sees it (the declaration, NPC's checks, and the
+            gaps, kept separate), plus the declaration
+            history. A registration with no media record yet
+            reads as not started."""
+            if app.store.get_registration(id) is None:
+                return errors.unknown()
+            records = app.store.list_media_records(id)
+            latest = records[-1] if records else None
+            return 200, {
+                "record_id": id,
+                "standing": latest["status"] if latest
+                else "not_started",
+                "media_record": latest,
+                "history": [{
+                    "record_id": r["record_id"],
+                    "declared_at": r["declared_at"],
+                    "status": r["status"],
+                    "supersedes":
+                        (r.get("declaration") or {})
+                        .get("supersedes"),
+                } for r in records],
+            }
+
+        @app.route("GET",
+                   r"^/v1/records/(?P<id>[^/]{1,128})"
+                   r"/verification-evaluation$")
+        def get_verification_evaluation(req, id):
+            """Public read of a registration's automated
+            evaluation state, so the owner-facing surfaces can
+            show exactly one state: not started, in review with
+            the reason, held for balance, or the verdict issued
+            (with the attestation it minted)."""
+            if app.store.get_registration(id) is None:
+                return errors.unknown()
+            evaluation = app.store.get_verification_evaluation(id)
+            return 200, {
+                "record_id": id,
+                "state": evaluation["state"] if evaluation
+                else "not_started",
+                "evaluation": evaluation,
+            }
+
+        @app.route("GET", r"^/v1/verification-review-queue$")
+        @app.require_role("issuer")
+        def verification_review_queue(req):
+            """NPC's review queue for the automated route: every
+            request the automated checks did not cleanly clear,
+            with its evidence attached, so the issuer decision is
+            a review of evidence, not a research project."""
+            items = []
+            for evaluation in app.store.list_verification_evaluations(
+                    state="in_review"):
+                subject_id = evaluation["subject_record_id"]
+                subject = app.store.get_registration(subject_id)
+                items.append({
+                    "evaluation": evaluation,
+                    "request": app.store.get_verification_request(
+                        subject_id),
+                    "evidence": app.store.get_verification_evidence(
+                        subject_id),
+                    "change_events":
+                        app.store.list_connected_change_events(
+                            subject_id),
+                    "subject": {
+                        "record_id": subject_id,
+                        "kind": subject.get("kind")
+                        if subject else None,
+                        "agent_name": subject.get("agent_name")
+                        if subject else None,
+                        "owner_name": subject.get("owner_name")
+                        if subject else None,
+                    },
+                })
+            return 200, {"items": items, "count": len(items)}
 
         # -- Federated identity linking (phase 1, 2026-10-19) ------------
         # The linking service behind the registry's identity_signals
@@ -3511,6 +4201,188 @@ class App:
                 lambda: app.accounts.complete_handoff_for_session(
                     account, body.get("handoff_id")))
 
+        # -- organizations (org server layer, stage 1) ----------------
+        # Companies as instances of their people's accounts. Every
+        # route resolves the account session first; the org
+        # service then resolves the requester's membership grant
+        # and filters the answer by its permission level. A
+        # non-member's read answers 404 (see orgs._require_member),
+        # so these routes never confirm an org exists to someone
+        # who does not belong to it.
+
+        def _org_call(fn):
+            try:
+                return 200, fn()
+            except orgs_module.OrgError as exc:
+                return exc.status, exc.body
+
+        @app.route("POST", r"^/v1/orgs$")
+        def org_create(req):
+            ctx = _account_ctx(req)
+            if ctx is None:
+                return errors.unauthorized()
+            account, _session = ctx
+            body = req.body or {}
+            return _org_call(lambda: app.orgs.create_org(
+                account, body.get("name"),
+                body.get("tier") or "business"))
+
+        @app.route("GET", r"^/v1/orgs$")
+        def org_list(req):
+            ctx = _account_ctx(req)
+            if ctx is None:
+                return errors.unauthorized()
+            account, _session = ctx
+            return _org_call(lambda: app.orgs.list_orgs(account))
+
+        @app.route("POST",
+                   r"^/v1/orgs/(?P<org_id>[^/]{1,128})/members$")
+        def org_add_member(req, org_id):
+            ctx = _account_ctx(req)
+            if ctx is None:
+                return errors.unauthorized()
+            account, _session = ctx
+            body = req.body or {}
+            return _org_call(lambda: app.orgs.add_member(
+                account, org_id, body.get("email"), body.get("level")))
+
+        @app.route("POST",
+                   r"^/v1/orgs/(?P<org_id>[^/]{1,128})/brain$")
+        def org_file_brain(req, org_id):
+            ctx = _account_ctx(req)
+            if ctx is None:
+                return errors.unauthorized()
+            account, _session = ctx
+            body = req.body or {}
+            return _org_call(lambda: app.orgs.file_brain(
+                account, org_id, body.get("text"),
+                body.get("min_level")))
+
+        @app.route("GET",
+                   r"^/v1/orgs/(?P<org_id>[^/]{1,128})/state$")
+        def org_state(req, org_id):
+            ctx = _account_ctx(req)
+            if ctx is None:
+                return errors.unauthorized()
+            account, _session = ctx
+            return _org_call(lambda: app.orgs.state_for(account, org_id))
+
+        # -- organizations, stage 2: lifecycle, reviews, draws -----
+        # Same session and no-leak rules as stage 1. Mutations
+        # accept an optional base_revision; a stale one answers
+        # 409 revision_conflict and changes nothing.
+
+        @app.route("POST",
+                   r"^/v1/orgs/(?P<org_id>[^/]{1,128})/members/"
+                   r"(?P<account_id>[^/]{1,128})/level$")
+        def org_set_level(req, org_id, account_id):
+            ctx = _account_ctx(req)
+            if ctx is None:
+                return errors.unauthorized()
+            account, _session = ctx
+            body = req.body or {}
+            return _org_call(lambda: app.orgs.set_level(
+                account, org_id, account_id, body.get("level"),
+                base_revision=body.get("base_revision")))
+
+        @app.route("POST",
+                   r"^/v1/orgs/(?P<org_id>[^/]{1,128})/members/"
+                   r"(?P<account_id>[^/]{1,128})/revoke$")
+        def org_revoke_member(req, org_id, account_id):
+            ctx = _account_ctx(req)
+            if ctx is None:
+                return errors.unauthorized()
+            account, _session = ctx
+            body = req.body or {}
+            return _org_call(lambda: app.orgs.revoke_member(
+                account, org_id, account_id,
+                base_revision=body.get("base_revision")))
+
+        @app.route("POST",
+                   r"^/v1/orgs/(?P<org_id>[^/]{1,128})/members/"
+                   r"(?P<account_id>[^/]{1,128})/restore$")
+        def org_restore_member(req, org_id, account_id):
+            ctx = _account_ctx(req)
+            if ctx is None:
+                return errors.unauthorized()
+            account, _session = ctx
+            body = req.body or {}
+            return _org_call(lambda: app.orgs.restore_member(
+                account, org_id, account_id,
+                base_revision=body.get("base_revision")))
+
+        @app.route("POST",
+                   r"^/v1/orgs/(?P<org_id>[^/]{1,128})/transfer$")
+        def org_transfer(req, org_id):
+            ctx = _account_ctx(req)
+            if ctx is None:
+                return errors.unauthorized()
+            account, _session = ctx
+            body = req.body or {}
+            return _org_call(lambda: app.orgs.transfer_ownership(
+                account, org_id, body.get("account_id"),
+                base_revision=body.get("base_revision")))
+
+        @app.route("POST",
+                   r"^/v1/orgs/(?P<org_id>[^/]{1,128})/reviews$")
+        def org_issue_review(req, org_id):
+            ctx = _account_ctx(req)
+            if ctx is None:
+                return errors.unauthorized()
+            account, _session = ctx
+            body = req.body or {}
+            return _org_call(lambda: app.orgs.issue_review(
+                account, org_id, body.get("subject_account_id"),
+                body.get("engagement"), body.get("text"),
+                base_revision=body.get("base_revision")))
+
+        @app.route("POST",
+                   r"^/v1/orgs/(?P<org_id>[^/]{1,128})/reviews/"
+                   r"(?P<review_id>[^/]{1,128})/reply$")
+        def org_reply_review(req, org_id, review_id):
+            ctx = _account_ctx(req)
+            if ctx is None:
+                return errors.unauthorized()
+            account, _session = ctx
+            body = req.body or {}
+            return _org_call(lambda: app.orgs.reply_review(
+                account, org_id, review_id, body.get("text"),
+                base_revision=body.get("base_revision")))
+
+        @app.route("POST",
+                   r"^/v1/orgs/(?P<org_id>[^/]{1,128})/reviews/"
+                   r"(?P<review_id>[^/]{1,128})/disclosure$")
+        def org_review_disclosure(req, org_id, review_id):
+            ctx = _account_ctx(req)
+            if ctx is None:
+                return errors.unauthorized()
+            account, _session = ctx
+            body = req.body or {}
+            return _org_call(lambda: app.orgs.set_review_disclosure(
+                account, org_id, review_id, body.get("disclosure"),
+                base_revision=body.get("base_revision")))
+
+        @app.route("GET", r"^/v1/accounts/me/work-history$")
+        def account_work_history(req):
+            ctx = _account_ctx(req)
+            if ctx is None:
+                return errors.unauthorized()
+            account, _session = ctx
+            return _org_call(lambda: app.orgs.work_history(account))
+
+        @app.route("POST",
+                   r"^/v1/orgs/(?P<org_id>[^/]{1,128})/draws$")
+        def org_record_draw(req, org_id):
+            ctx = _account_ctx(req)
+            if ctx is None:
+                return errors.unauthorized()
+            account, _session = ctx
+            body = req.body or {}
+            return _org_call(lambda: app.orgs.record_draw(
+                account, org_id, body.get("tokens"),
+                body.get("label"),
+                base_revision=body.get("base_revision")))
+
         # -- account check history + session checks (Biblo tab) --------
         # A signed-in account runs AI checks under its session alone:
         # no client ever holds a verifier key, and the server runs
@@ -3998,6 +4870,42 @@ class App:
             account, _session = ctx
             return app.runs.create_run(account, record_id, req.body)
 
+        # -- NPC-hosted model calls (npc_verify.hosted_models) --------
+        # The desktop's two named model choices (Ergo, Muse
+        # Wonder) served on NPC's own provider keys, charged to
+        # the signed-in account's balance in $NPC on measured
+        # usage. The session is the only identity: the charged
+        # ledger row derives from the session's account alone,
+        # and no body field is read for identity. A provider NPC
+        # has not configured rests, and the routes answer its
+        # plain not-available-yet state; a short balance answers
+        # 402 before any provider call. The chat POST rides the
+        # idempotency wrapper with the route scoped to the
+        # account, so a retried send replays the first answer
+        # instead of calling or charging twice, and one account's
+        # key can never replay another's answer.
+        @app.route("GET", r"^/v1/account/models$")
+        def account_models(req):
+            ctx = _account_ctx(req)
+            if ctx is None:
+                return errors.unauthorized()
+            account, _session = ctx
+            return 200, app.hosted_models.models_body(account)
+
+        @app.route("POST",
+                   r"^/v1/account/models/(?P<provider>[^/]{1,32})/chat$")
+        def account_model_chat(req, provider):
+            ctx = _account_ctx(req)
+            if ctx is None:
+                return errors.unauthorized()
+            account, _session = ctx
+            route = "POST /v1/account/models/chat:" \
+                + account["account_id"]
+            return app._idempotent(
+                req, route,
+                lambda: app.hosted_models.chat(
+                    account, provider, req.body))
+
     # -- idempotency (audit D4) ---------------------------------------------
     def _idempotent(self, req, route, produce):
         """Honor an optional Idempotency-Key header on a minting POST.
@@ -4197,14 +5105,15 @@ def create_app(db_path: str, keys_dir: str, detector=None,
                coinbase_reader=None, payments=None,
                anchor_chain=None, video_detector=None,
                audio_detector=None, media_fetcher=None,
-               staging_store=None) -> App:
+               staging_store=None, hosted_model_providers=None) -> App:
     return App(db_path, keys_dir, detector=detector, fetcher=fetcher,
                chat_provider=chat_provider, chat_config=chat_config,
                mailer=mailer, link_http=link_http,
                coinbase_reader=coinbase_reader, payments=payments,
                anchor_chain=anchor_chain, video_detector=video_detector,
                audio_detector=audio_detector, media_fetcher=media_fetcher,
-               staging_store=staging_store)
+               staging_store=staging_store,
+               hosted_model_providers=hosted_model_providers)
 
 
 def run(db_path: str, keys_dir: str, host="127.0.0.1", port=8787):

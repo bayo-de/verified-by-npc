@@ -68,12 +68,10 @@ class UnknownSubject(Exception):
 #: NPC_VERIFY_API_URL (e.g. http://127.0.0.1:8787).
 DEFAULT_API_URL = "https://api.npclabs.xyz"
 
-#: Public read-only verifier key bundled with the client: the same demo
-#: verifier key the Chrome extension ships
-#: (plugins/chrome-extension/config.js). Verifier role only: it can read
-#: records and verify claims; it cannot issue or administer. Developers
-#: override with NPC_VERIFY_API_KEY.
-DEFAULT_API_KEY = "npc_demo_HNL8-qoMjLTVvDCYog1scIZm4JgrganOI2RRFoTFI-E"
+#: API key taken from the NPC_VERIFY_API_KEY environment variable. No
+#: key is bundled with the client: when the variable is unset, the key
+#: is empty and authenticated calls raise a clear error.
+DEFAULT_API_KEY = os.environ.get("NPC_VERIFY_API_KEY", "")
 
 
 def _config():
@@ -351,8 +349,9 @@ def make_client(base_url=None, api_key=None, timeout=10):
     """Build a VerifiedClient for API v1.
 
     Env defaults: NPC_VERIFY_API_URL (default https://api.npclabs.xyz),
-    NPC_VERIFY_API_KEY (a public read-only verifier key is bundled when
-    unset). All response-signature verification happens inside the client.
+    NPC_VERIFY_API_KEY (no key is bundled; set the variable to make
+    authenticated calls). All response-signature verification happens
+    inside the client.
     """
     return VerifiedClient(base_url=base_url, api_key=api_key,
                           timeout=timeout)

@@ -11,6 +11,8 @@ from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
 from typing import Optional
 
+from . import kya as _kya
+
 SUBJECT_TYPES = ("claim", "credential", "product", "agent")
 VERDICTS = ("verified", "verified_with_caveats", "not_verified", "unknown")
 CREDENTIAL_STATUSES = ("valid", "revoked", "expired")
@@ -46,6 +48,11 @@ class Attestation:
     claim_hash: Optional[str] = None
     signature_b64: str = ""
     key_id: str = ""
+    # Signature algorithm of this attestation, stamped from the signing
+    # key at mint time (crypto-agility, roadmap P2-5). Metadata only:
+    # the signed core is unchanged from the original convention, so
+    # every existing attestation's signature still verifies as minted.
+    sig_alg: str = "Ed25519"
     anchor_chain: str = "base"
     anchor_tx: Optional[str] = None
     anchor_hash: str = ""
@@ -75,7 +82,7 @@ class Attestation:
 
     def public_dict(self) -> dict:
         """Response-safe dict (findings already sanitized at issuance)."""
-        return {
+        out = {
             "id": self.id,
             "subject_type": self.subject_type,
             "subject_id": self.subject_id,
@@ -86,6 +93,7 @@ class Attestation:
             "findings_summary": self.findings_summary,
             "signature": self.signature_b64,
             "key_id": self.key_id,
+            "sig_alg": self.sig_alg,
             "onchain_anchor": {
                 "chain": self.anchor_chain,
                 "tx": self.anchor_tx,
@@ -95,6 +103,14 @@ class Attestation:
             "revoked": self.revoked,
             "created_at": self.created_at,
         }
+        # KYA block (npc_verify.kya): agent attestations only,
+        # and only while NPC_KYA_FIELDS=1. No principal is stored
+        # on an attestation, so that field is honestly null.
+        if self.subject_type == "agent" and _kya.kya_enabled():
+            out["kya"] = _kya.kya_for_scope(
+                scope=self.scope, expires_at=self.expires_at,
+                revoked=self.revoked, verdict=self.verdict)
+        return out
 
 
 @dataclass
@@ -166,4 +182,12 @@ class AgentAttestation:
     notes: str = ""  # sanitized
 
     def public_dict(self) -> dict:
-        return asdict(self)
+        out = asdict(self)
+        # KYA block (npc_verify.kya), only while NPC_KYA_FIELDS=1.
+        # This shape carries no principal and no revoked flag, so
+        # both stay honestly absent from the block's basis.
+        if _kya.kya_enabled():
+            out["kya"] = _kya.kya_for_scope(
+                scope=self.scope, valid_from=self.valid_from,
+                valid_until=self.valid_until, verdict=self.verdict)
+        return out

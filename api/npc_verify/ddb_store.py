@@ -147,7 +147,8 @@ class DynamoDBStore:
             "expires_at": a.expires_at,
             "findings_summary": a.findings_summary,
             "claim_hash": a.claim_hash, "signature_b64": a.signature_b64,
-            "key_id": a.key_id, "anchor_chain": a.anchor_chain,
+            "key_id": a.key_id, "sig_alg": a.sig_alg,
+            "anchor_chain": a.anchor_chain,
             "anchor_tx": a.anchor_tx, "anchor_hash": a.anchor_hash,
             "anchor_status": a.anchor_status,
             "revoked": 1 if a.revoked else 0, "created_at": a.created_at,
@@ -618,6 +619,151 @@ class DynamoDBStore:
         with self._lock:
             row = self._get_row("VREQ", subject_record_id)
         return json.loads(row["record_json"]) if row else None
+
+    def add_verification_evidence(self, record, subject_record_id,
+                                  email):
+        """Store the latest signed verification-evidence record
+        for a subject, replacing any earlier submission. Same
+        contract as the SQLite store."""
+        row = {"subject_record_id": subject_record_id,
+               "evidence_record_id": record["record_id"],
+               "email_hash": registration_email_hash(email),
+               "submitted_at": record["submitted_at"],
+               "record_json": json.dumps(record)}
+        with self._lock:
+            self._put_row("VEVID", subject_record_id, row)
+        return record
+
+    def get_verification_evidence(self, subject_record_id):
+        with self._lock:
+            row = self._get_row("VEVID", subject_record_id)
+        return json.loads(row["record_json"]) if row else None
+
+    def add_verification_evaluation(self, record, subject_record_id):
+        """Store the latest signed evaluation outcome for a
+        subject, replacing any earlier outcome. Same contract as
+        the SQLite store."""
+        row = {"subject_record_id": subject_record_id,
+               "evaluation_record_id": record["record_id"],
+               "state": record["state"],
+               "evaluated_at": record["evaluated_at"],
+               "record_json": json.dumps(record)}
+        with self._lock:
+            self._put_row("VEVAL", subject_record_id, row)
+        return record
+
+    def get_verification_evaluation(self, subject_record_id):
+        with self._lock:
+            row = self._get_row("VEVAL", subject_record_id)
+        return json.loads(row["record_json"]) if row else None
+
+    # -- connected agents (Phase 2, 2026-12-14) ---------------------
+
+    def add_connected_challenge(self, record, subject_record_id,
+                                email):
+        """Store the latest ownership challenge for a subject.
+        Same contract as the SQLite store."""
+        row = {"subject_record_id": subject_record_id,
+               "challenge_record_id": record["record_id"],
+               "email_hash": registration_email_hash(email),
+               "issued_at": record["issued_at"],
+               "record_json": json.dumps(record)}
+        with self._lock:
+            self._put_row("CCHAL", subject_record_id, row)
+        return record
+
+    def get_connected_challenge(self, subject_record_id):
+        with self._lock:
+            row = self._get_row("CCHAL", subject_record_id)
+        return json.loads(row["record_json"]) if row else None
+
+    def add_connected_binding(self, record, subject_record_id):
+        """Store the latest identity binding for a subject. Same
+        contract as the SQLite store."""
+        row = {"subject_record_id": subject_record_id,
+               "binding_record_id": record["record_id"],
+               "bound_at": record["bound_at"],
+               "record_json": json.dumps(record)}
+        with self._lock:
+            self._put_row("CBIND", subject_record_id, row)
+        return record
+
+    def get_connected_binding(self, subject_record_id):
+        with self._lock:
+            row = self._get_row("CBIND", subject_record_id)
+        return json.loads(row["record_json"]) if row else None
+
+    def add_connected_change_event(self, record,
+                                   subject_record_id):
+        """Append an identity change event, keyed by its own
+        record id so events never replace each other. Same
+        contract as the SQLite store."""
+        row = {"subject_record_id": subject_record_id,
+               "event_record_id": record["record_id"],
+               "observed_at": record["observed_at"],
+               "record_json": json.dumps(record)}
+        with self._lock:
+            self._put_row("CCEVT", record["record_id"], row)
+        return record
+
+    def list_connected_change_events(self, subject_record_id):
+        with self._lock:
+            rows = self._query_rows("CCEVT")
+        records = [json.loads(r["record_json"]) for r in rows
+                   if r.get("subject_record_id")
+                   == subject_record_id]
+        records.sort(key=lambda r: r.get("observed_at", ""))
+        return records
+
+    def add_media_record(self, record, subject_record_id, email):
+        """Append a signed media record, keyed by its own
+        record id so records never replace each other. Same
+        contract as the SQLite store."""
+        row = {"subject_record_id": subject_record_id,
+               "media_record_id": record["record_id"],
+               "fingerprint": (record.get("media") or {})
+               .get("fingerprint") or "",
+               "email_hash": registration_email_hash(email),
+               "declared_at": record["declared_at"],
+               "record_json": json.dumps(record)}
+        with self._lock:
+            self._put_row("MEDREC", record["record_id"], row)
+        return record
+
+    def get_media_record(self, subject_record_id):
+        records = self.list_media_records(subject_record_id)
+        return records[-1] if records else None
+
+    def list_media_records(self, subject_record_id):
+        with self._lock:
+            rows = self._query_rows("MEDREC")
+        records = [json.loads(r["record_json"]) for r in rows
+                   if r.get("subject_record_id")
+                   == subject_record_id]
+        records.sort(key=lambda r: (r.get("declared_at", ""),
+                                    r.get("record_id", "")))
+        return records
+
+    def find_media_records_by_fingerprint(self, fingerprint):
+        with self._lock:
+            rows = self._query_rows("MEDREC")
+        records = [json.loads(r["record_json"]) for r in rows
+                   if r.get("fingerprint") == fingerprint]
+        records.sort(key=lambda r: (r.get("declared_at", ""),
+                                    r.get("record_id", "")))
+        return records
+
+    def list_verification_evaluations(self, state=None):
+        """Every latest evaluation, oldest first, optionally only
+        one state. Same contract as the SQLite store."""
+        with self._lock:
+            rows = self._query_rows("VEVAL")
+        records = [json.loads(r["record_json"]) for r in rows]
+        if state:
+            records = [r for r in records
+                       if r.get("state") == state]
+        records.sort(key=lambda r: r.get("evaluated_at", ""))
+        return records
 
     def list_verification_requests(self):
         """Every open verification request, oldest first: NPC's
@@ -1859,6 +2005,57 @@ class DynamoDBStore:
                 self._put_row("CREDIT_CODE", code_hash, row)
             return self._augment_credit_row(row, now)
 
+    # -- hosted model calls (npc_verify.hosted_models) ----------------
+    # Same contract as the SQLite store: one row per hosted call
+    # under the ledger row's hash, the exact $NPC cost on the row,
+    # and lifetime totals summed from the rows.
+
+    def add_hosted_model_call(self, code_hash, call):
+        """Record one hosted model call. Returns True when the
+        row landed, False when this call id was already
+        recorded."""
+        row = {"call_id": call["call_id"], "code_hash": code_hash,
+               "provider": call["provider"], "model": call["model"],
+               "tokens_in": int(call.get("tokens_in") or 0),
+               "cached_tokens_in":
+                   int(call.get("cached_tokens_in") or 0),
+               "tokens_out": int(call.get("tokens_out") or 0),
+               "usage_estimated":
+                   1 if call.get("usage_estimated") else 0,
+               "cost_npc": int(call.get("cost_npc") or 0),
+               "units_charged": int(call.get("units_charged") or 0),
+               "created_at": call["created_at"]}
+        with self._lock:
+            return bool(self._put_row(
+                "HOSTED_CALL#" + code_hash, call["call_id"], row,
+                if_absent=True))
+
+    def update_hosted_model_call_units(self, code_hash, call_id,
+                                       units_charged):
+        """Stamp the whole ledger units one recorded call's
+        settlement landed (the service settles after recording,
+        so the row lands first with zero and is stamped here)."""
+        with self._lock:
+            pk = "HOSTED_CALL#" + code_hash
+            row = self._get_row(pk, call_id)
+            if row is None:
+                return
+            row["units_charged"] = int(units_charged or 0)
+            self._put_row(pk, call_id, row)
+
+    def hosted_model_usage(self, code_hash):
+        """A ledger row's hosted totals, summed from its call
+        rows. An unseen row reads zeros."""
+        with self._lock:
+            rows = self._query_rows("HOSTED_CALL#" + code_hash)
+            return {
+                "calls": len(rows),
+                "total_cost_npc": sum(
+                    int(r.get("cost_npc") or 0) for r in rows),
+                "settled_units": sum(
+                    int(r.get("units_charged") or 0) for r in rows),
+            }
+
     def consume_credit(self, code_hash, image_identity, claim_hash,
                        charge_id, now, kind="standard",
                        hourly_limit=None, amount=1):
@@ -2390,6 +2587,94 @@ class DynamoDBStore:
         rows.sort(key=lambda r: (r["created_at"], r["event_id"]),
                   reverse=True)
         return rows[:int(limit)]
+
+    # -- organizations (org server layer, 2026-12-12) ----------------
+    # Same contract as the SQLite store's org methods: every list
+    # filters on its org_id (or account_id) here, so the partition
+    # between companies holds on this backend too.
+
+    def add_org(self, row) -> bool:
+        with self._lock:
+            return self._put_row("ORG", row["org_id"], dict(row),
+                                 if_absent=True)
+
+    def get_org(self, org_id):
+        with self._lock:
+            return self._get_row("ORG", org_id)
+
+    def update_org(self, row) -> None:
+        with self._lock:
+            self._put_row("ORG", row["org_id"], dict(row))
+
+    def add_org_membership(self, row) -> bool:
+        with self._lock:
+            return self._put_row("ORGMEM", row["grant_id"], dict(row),
+                                 if_absent=True)
+
+    def get_org_membership(self, grant_id):
+        with self._lock:
+            return self._get_row("ORGMEM", grant_id)
+
+    def update_org_membership(self, row) -> None:
+        with self._lock:
+            self._put_row("ORGMEM", row["grant_id"], dict(row))
+
+    def list_org_memberships(self, org_id):
+        with self._lock:
+            rows = self._query_rows("ORGMEM")
+        out = [r for r in rows if r.get("org_id") == org_id]
+        out.sort(key=lambda r: (r["granted_at"], r["grant_id"]))
+        return out
+
+    def list_org_memberships_for_account(self, account_id):
+        with self._lock:
+            rows = self._query_rows("ORGMEM")
+        out = [r for r in rows if r.get("account_id") == account_id]
+        out.sort(key=lambda r: (r["granted_at"], r["grant_id"]))
+        return out
+
+    def add_org_brain_entry(self, row) -> bool:
+        with self._lock:
+            return self._put_row("ORGBRAIN", row["entry_id"], dict(row),
+                                 if_absent=True)
+
+    def list_org_brain(self, org_id):
+        with self._lock:
+            rows = self._query_rows("ORGBRAIN")
+        out = [r for r in rows if r.get("org_id") == org_id]
+        out.sort(key=lambda r: (r["created_at"], r["entry_id"]),
+                 reverse=True)
+        return out
+
+    def add_org_review(self, row) -> bool:
+        with self._lock:
+            return self._put_row("ORGREVIEW", row["review_id"],
+                                 dict(row), if_absent=True)
+
+    def list_org_reviews(self, org_id):
+        with self._lock:
+            rows = self._query_rows("ORGREVIEW")
+        out = [r for r in rows if r.get("org_id") == org_id]
+        out.sort(key=lambda r: (r["issued_at"], r["review_id"]),
+                 reverse=True)
+        return out
+
+    def update_org_review(self, row) -> None:
+        with self._lock:
+            self._put_row("ORGREVIEW", row["review_id"], dict(row))
+
+    def add_org_draw(self, row) -> bool:
+        with self._lock:
+            return self._put_row("ORGDRAW", row["draw_id"], dict(row),
+                                 if_absent=True)
+
+    def list_org_draws(self, org_id):
+        with self._lock:
+            rows = self._query_rows("ORGDRAW")
+        out = [r for r in rows if r.get("org_id") == org_id]
+        out.sort(key=lambda r: (r["created_at"], r["draw_id"]),
+                 reverse=True)
+        return out
 
     def install_seed_records(self, records) -> int:
         """Cold-start recovery seed: put each signed registration

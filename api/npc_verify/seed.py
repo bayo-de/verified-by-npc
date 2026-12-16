@@ -41,6 +41,7 @@ def _sign_attestation(keys, att: Attestation) -> Attestation:
     key_id, sig = keys.sign("issuer", canonicalize(core))
     att.signature_b64 = base64.b64encode(sig).decode()
     att.key_id = key_id
+    att.sig_alg = keys.algorithm_for(key_id)
     import hashlib
     att.anchor_hash = hashlib.sha256(canonicalize(core)).hexdigest()
     att.anchor_status = "not_anchored"  # Phase 1: hash recorded, no chain write

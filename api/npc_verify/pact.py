@@ -39,6 +39,7 @@ from datetime import datetime, timezone
 
 from . import kya
 from .canonical import canonicalize, canonical_sha256_hex
+from .keys import DEFAULT_ALGORITHM
 from .models import is_iso8601, utcnow_iso
 
 GENESIS_HASH = "0" * 64
@@ -58,32 +59,44 @@ def sign_record(keys, core: dict) -> dict:
     """Sign a record core with the active issuer key.
 
     The signature covers the canonical bytes of the record including
-    key_id and excluding the signature field itself: the library's
-    signing convention, identical to the scratch demonstration.
+    key_id and sig_alg and excluding the signature field itself: the
+    library's signing convention, identical to the scratch
+    demonstration. sig_alg names the record's signature algorithm
+    inside the signed payload (crypto-agility, roadmap P2-5), so a
+    portable record stays self-describing when a second algorithm
+    arrives; it is stamped from the signing key, never from input.
     """
     rec = dict(core)
     rec["key_id"] = keys.active_key_id(SIGNING_PURPOSE)
     if not rec["key_id"]:
         raise RuntimeError(f"no active key for purpose '{SIGNING_PURPOSE}'")
+    rec["sig_alg"] = keys.algorithm_for(rec["key_id"])
     _, sig = keys.sign(SIGNING_PURPOSE, canonicalize(rec))
     rec["signature"] = base64.b64encode(sig).decode()
     return rec
 
 
 def verify_record(keys, rec: dict) -> bool:
-    """Verify a signed record against the published key registry."""
+    """Verify a signed record against the published key registry.
+
+    Records minted before the sig_alg field existed carry no sig_alg;
+    a missing field reads as the original Ed25519 convention, so the
+    whole pre-agility history verifies unchanged. A record naming an
+    algorithm the registry does not implement fails closed.
+    """
     if not isinstance(rec, dict):
         return False
     key_id = rec.get("key_id")
     sig_b64 = rec.get("signature")
     if not key_id or not sig_b64:
         return False
+    alg = rec.get("sig_alg") or DEFAULT_ALGORITHM
     body = {k: v for k, v in rec.items() if k != "signature"}
     try:
         sig = base64.b64decode(sig_b64)
     except Exception:
         return False
-    return keys.verify(key_id, canonicalize(body), sig)
+    return keys.verify_as(key_id, alg, canonicalize(body), sig)
 
 
 # -- consent records ----------------------------------------------------------

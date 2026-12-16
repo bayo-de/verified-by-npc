@@ -20,6 +20,27 @@ from .models import utcnow_iso
 
 PURPOSES = ("api_signing", "issuer")
 
+# Signature algorithms (crypto-agility seam, roadmap P2-5, 2026-12-02).
+# Ed25519 is the only implemented algorithm today. Records name the
+# algorithm they were signed with (pact records carry it inside the
+# signed payload as "sig_alg"; attestations carry it as a field), and
+# verification dispatches on that name through this registry and fails
+# closed on a name it does not know. A future algorithm (ML-DSA,
+# FIPS 204) plugs in here, beside Ed25519, without touching record
+# formats or re-signing history: old keys stay published with their
+# algorithm labeled (see publish()), so old records verify forever
+# under the algorithm they were minted with.
+DEFAULT_ALGORITHM = "Ed25519"
+
+_ALGORITHMS = {
+    "Ed25519": (ed25519.sign, ed25519.verify),
+}
+
+
+def known_algorithm(name) -> bool:
+    """True when `name` is an implemented signature algorithm."""
+    return name in _ALGORITHMS
+
 # Deployment-supplied signing keys (audit item D1): when BOTH of a
 # purpose's environment variables are set, the deployment's key for
 # that purpose is loaded from them instead of being generated or
@@ -198,6 +219,33 @@ class KeyRegistry:
             return False
         return ed25519.verify(pub, message, signature)
 
+    def algorithm_for(self, key_id: str):
+        """The signature algorithm of a registered key, or None.
+
+        Every key in the registry today is Ed25519. When a key of a
+        second algorithm is registered it will carry its algorithm in
+        its registry entry, and this stays the one place that reads it,
+        so callers never hardcode an algorithm per key.
+        """
+        if key_id and self.store.public_key_b64(key_id):
+            return DEFAULT_ALGORITHM
+        return None
+
+    def verify_as(self, key_id: str, algorithm, message: bytes,
+                  signature: bytes) -> bool:
+        """Verify a signature under a named algorithm.
+
+        Fails closed: an unknown or unsupported algorithm name never
+        verifies, whatever the signature bytes say.
+        """
+        impl = _ALGORITHMS.get(algorithm or "")
+        if impl is None:
+            return False
+        pub = self.public_key(key_id)
+        if pub is None:
+            return False
+        return impl[1](pub, message, signature)
+
     def ensure_bootstrap(self):
         """Create keys for every purpose that lacks an active key."""
         created = []
@@ -214,7 +262,8 @@ class KeyRegistry:
             entry = {
                 "key_id": r["key_id"],
                 "public_key": r["public_key_b64"],
-                "algorithm": "Ed25519",
+                "algorithm": (self.algorithm_for(r["key_id"])
+                              or DEFAULT_ALGORITHM),
                 "status": r["status"],
                 "created_at": r["created_at"],
                 "retired_at": r["retired_at"],
