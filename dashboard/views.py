@@ -536,7 +536,8 @@ NPC_CREDENTIAL_JS = _load_sibling_js("npc_credential.js")
 # wallet_claim.js, next to this one: the record wallet-claim flow
 # (challenge, readable statement, message signature, claim state),
 # shared with its Node tests exactly like npc_credential.js. The
-# page wiring below drives it through window.ethereum.
+# page wiring below drives it through the provider the module's
+# EIP-6963 discovery chooses (window.ethereum is the fallback).
 WALLET_CLAIM_JS = _load_sibling_js("wallet_claim.js")
 
 # Register a file: the file-flow wiring for the Verify yours page.
@@ -1064,7 +1065,7 @@ REQUEST_VERIFY_JS = """
     if (!box || box.getAttribute("data-wired")) return;
     box.setAttribute("data-wired", "1");
     var base = (box.getAttribute("data-api-base") || "")
-      .replace(/\\/+$/, "");
+      .replace(/\/+$/, "");
     var id = box.getAttribute("data-record-id") || "";
     var form = box.querySelector("form");
     var status = box.querySelector(".npc-request-status");
@@ -1143,7 +1144,6 @@ REQUEST_VERIFY_JS = """
 })();
 """
 
-
 # Biblo chat widget (biblo-chat-SPEC-2026-10-15.md section 2). Plain
 # browser JavaScript, no dependencies, in the same pattern as the
 # Verify yours script. Rules it lives by: it renders only what the
@@ -1152,7 +1152,7 @@ REQUEST_VERIFY_JS = """
 # and every failure lands on a quiet line, never a broken panel. The
 # widget never blocks the page: on /verify it floats clear of the
 # registration forms, and its resting state disables only itself.
-CHAT_JS = """
+CHAT_JS = r"""
 (function () {
   if (!window.fetch) return;
   var OPENING = "Hello. I am Biblo, the assistant here at NPC Labs. " +
@@ -1171,7 +1171,7 @@ CHAT_JS = """
   }
   function initPanel(panel) {
     var base = (panel.getAttribute("data-api-base") || "")
-      .replace(/\\/+$/, "");
+      .replace(/\/+$/, "");
     var log = panel.querySelector(".npc-chat-log");
     var form = panel.querySelector(".npc-chat-form");
     var input = form.querySelector("input");
@@ -1205,9 +1205,9 @@ CHAT_JS = """
             typeof s.path !== "string") return false;
         var t = s.title.trim();
         if (!t) return false;
-        if (/unable to verify|not verified|internal|error|failed|unavailable|meta\\s*muse/i
+        if (/unable to verify|not verified|internal|error|failed|unavailable|meta\s*muse/i
             .test(t)) return false;
-        return /^(\\/|https:\\/\\/)/.test(s.path);
+        return /^(\/|https:\/\/)/.test(s.path);
       });
     }
     function addBiblo(text, sources, myTurn, withFeedback) {
@@ -1225,8 +1225,8 @@ CHAT_JS = """
       }
       if (withFeedback && threadId) {
         var fb = el("div", null, "npc-chat-fb");
-        [["up", "\\uD83D\\uDC4D", "Helpful"],
-         ["down", "\\uD83D\\uDC4E", "Not helpful"]].forEach(function (o) {
+        [["up", "\uD83D\uDC4D", "Helpful"],
+         ["down", "\uD83D\uDC4E", "Not helpful"]].forEach(function (o) {
           var b = el("button", o[1]);
           b.type = "button";
           b.setAttribute("aria-label", o[2]);
@@ -1368,23 +1368,23 @@ def chat_panel_html(api_base, floating):
     """One Biblo chat panel. The floating variant rides every page;
     the inline variant is the /help Ask Biblo section."""
     starters = "".join(
-        '<button type="button" data-q="%s">%s</button>'
-        % (esc(q), esc(q)) for q in CHAT_STARTERS)
+        f'<button type="button" data-q="{esc(q)!s}">{esc(q)!s}</button>'
+        for q in CHAT_STARTERS)
     close = ('<button type="button" class="npc-chat-close" '
              'aria-label="Close chat">&times;</button>'
              ) if floating else ""
-    return """
-<section class="npc-chat-panel %s" data-api-base="%s"%s aria-label="Ask Biblo">
-<div class="npc-chat-head"><span><span class="who">Biblo</span><span class="sub">AI assistant for NPC Labs</span></span>%s</div>
-<div class="npc-chat-log"></div>
-<div class="npc-chat-starters">%s</div>
-<div class="npc-chat-notice">Conversations may be read by the NPC team to improve these answers. Please do not share private details here.</div>
-<form class="npc-chat-form"><input type="text" maxlength="1000" placeholder="Ask about records or verification" aria-label="Your question"><button type="submit">Send</button></form>
-</section>""" % (
-        "floating" if floating else "inline",
-        esc(api_base),
-        ' id="npc-chat-float" hidden' if floating else "",
-        close, starters)
+    return (
+        f"\n<section class=\"npc-chat-panel "
+        f"{('floating' if floating else 'inline')!s}"
+        f"\" data-api-base=\""
+        f"{esc(api_base)!s}"
+        f"\""
+        f"{(' id=\"npc-chat-float\" hidden' if floating else '')!s}"
+        f" aria-label=\"Ask Biblo\">\n<div class=\"npc-chat-head\"><span><span class=\"who\">Biblo</span><span class=\"sub\">AI assistant for NPC Labs</span></span>"
+        f"{close!s}"
+        f"</div>\n<div class=\"npc-chat-log\"></div>\n<div class=\"npc-chat-starters\">"
+        f"{starters!s}"
+        f"</div>\n<div class=\"npc-chat-notice\">Conversations may be read by the NPC team to improve these answers. Please do not share private details here.</div>\n<form class=\"npc-chat-form\"><input type=\"text\" maxlength=\"1000\" placeholder=\"Ask about records or verification\" aria-label=\"Your question\"><button type=\"submit\">Send</button></form>\n</section>")
 
 
 def chat_widget_html(api_base):
@@ -1401,13 +1401,13 @@ def chat_widget_html(api_base):
 
 
 def live_lookup_marker(api_base, record_id=None):
-    return ('<div id="npc-live-lookup" data-api-base="%s"%s hidden></div>'
-            '<script>%s</script><script>%s</script>%s' % (
-                esc(api_base),
-                (' data-id="%s"' % esc(record_id)) if record_id else "",
-                LIVE_LOOKUP_JS, REQUEST_VERIFY_JS, IDENTITY_PANEL_JS)
-            + "<script>%s</script>%s" % (
-                WALLET_CLAIM_JS, WALLET_CLAIM_DOM_JS))
+    return (
+        f'<div id="npc-live-lookup" data-api-base="{esc(api_base)!s}"'
+        f'{((" data-id=\"%s\"" % esc(record_id)) if record_id else "")!s}'
+        f' hidden></div><script>{LIVE_LOOKUP_JS!s}</script>'
+        f'<script>{REQUEST_VERIFY_JS!s}</script>{IDENTITY_PANEL_JS!s}'
+        + f'<script>{WALLET_CLAIM_JS!s}</script>'
+        f'{WALLET_CLAIM_DOM_JS!s}')
 
 
 def request_verification_html(record_id, api_base):
@@ -1465,7 +1465,6 @@ def identity_panel_html(panel):
     return "".join(parts)
 
 
-
 # The wallet-claim box wiring. The flow itself lives in
 # wallet_claim.js (NPCWalletClaim); this script builds the box on a
 # record's page, reads the claim state first, and only then shows
@@ -1512,37 +1511,14 @@ WALLET_CLAIM_DOM_JS = r"""
       .replace(/\/+$/, "");
     var id = box.getAttribute("data-record-id") || "";
     if (!base || !id) { box.remove(); return; }
-    window.NPCWalletClaim.fetchClaimState({
-      fetchFn: window.fetch.bind(window), apiBase: base,
-      recordId: id
-    }).then(function (state) {
-      if (!state) { box.remove(); return; }
-      if (state.claimed) {
-        var latest = (state.claims || [])[0] || {};
-        renderClaimed(box, state.wallet_claimed_by,
-                      latest.claimed_at);
-        return;
-      }
-      box.appendChild(el("h3",
-        "Claim this record with your wallet"));
-      box.appendChild(el("p",
-        "Optional, and only for the person who registered this " +
-        "record. Your wallet signs one short statement naming " +
-        "this record. Signing is a message signature: it moves " +
-        "no funds, approves nothing, and costs nothing. Your " +
-        "record stands on its own without a claim."));
-      if (!window.ethereum) {
-        box.appendChild(el("p",
-          "No wallet was found in this browser, so there is " +
-          "nothing to connect yet. To claim this record, open " +
-          "this page in a browser with a wallet installed, " +
-          "such as MetaMask, or in your wallet app's own " +
-          "browser, then come back to this record. Claiming " +
-          "is optional, and your record stands on its own " +
-          "without a claim."));
-        box.appendChild(el("p", window.NPCWalletClaim.BOUNDARY));
-        return;
-      }
+    /* The claim form, built once the record is known to be
+     * unclaimed and a wallet is within reach. The wallet to
+     * talk to is chosen at submit time, by the module's
+     * EIP-6963 discovery: a browser holding several wallets can
+     * hand window.ethereum to a wallet the person is not
+     * looking at, and the status line names the chosen wallet
+     * so they know where the request went. */
+    function offerClaim() {
       var form = el("form");
       form.className = "npc-claim-form";
       var label = el("label", "The email you registered with ");
@@ -1570,20 +1546,36 @@ WALLET_CLAIM_DOM_JS = r"""
       form.addEventListener("submit", function (ev) {
         ev.preventDefault();
         var email = (form.elements["email"].value || "").trim();
-        status.textContent = "Connecting your wallet.";
+        status.textContent =
+          "Connecting your wallet. If a separate wallet " +
+          "window opens, finish the request there.";
         button.disabled = true;
-        window.NPCWalletClaim.runClaimFlow({
-          provider: window.ethereum,
-          fetchFn: window.fetch.bind(window),
-          apiBase: base, recordId: id, email: email,
-          onStatement: function (message) {
-            statement.textContent = message;
-            statement.hidden = false;
+        window.NPCWalletClaim.discoverProvider({
+          events: window, ethereum: window.ethereum
+        }).then(function (found) {
+          var walletName = found && found.walletName;
+          if (walletName) {
             status.textContent =
-              "Your wallet is showing this statement. Sign it " +
-              "to claim this record, or close the wallet prompt " +
-              "to stop.";
+              "Connecting to " + walletName + ". If a " +
+              "separate " + walletName + " window opens, " +
+              "finish the request there.";
           }
+          return window.NPCWalletClaim.runClaimFlow({
+            provider: found && found.provider,
+            fetchFn: window.fetch.bind(window),
+            apiBase: base, recordId: id, email: email,
+            onStatement: function (message) {
+              statement.textContent = message;
+              statement.hidden = false;
+              status.textContent = walletName
+                ? walletName + " is showing this statement. " +
+                  "Sign it to claim this record, or close " +
+                  "the wallet prompt to stop."
+                : "Your wallet is showing this statement. " +
+                  "Sign it to claim this record, or close " +
+                  "the wallet prompt to stop.";
+            }
+          });
         }).then(function (out) {
           form.hidden = true;
           statement.hidden = true;
@@ -1601,6 +1593,52 @@ WALLET_CLAIM_DOM_JS = r"""
             : "The claim did not go through. Nothing was claimed.";
         });
       });
+    }
+    window.NPCWalletClaim.fetchClaimState({
+      fetchFn: window.fetch.bind(window), apiBase: base,
+      recordId: id
+    }).then(function (state) {
+      if (!state) { box.remove(); return; }
+      if (state.claimed) {
+        var latest = (state.claims || [])[0] || {};
+        renderClaimed(box, state.wallet_claimed_by,
+                      latest.claimed_at);
+        return;
+      }
+      box.appendChild(el("h3",
+        "Claim this record with your wallet"));
+      box.appendChild(el("p",
+        "Optional, and only for the person who registered this " +
+        "record. Your wallet signs one short statement naming " +
+        "this record. Signing is a message signature: it moves " +
+        "no funds, approves nothing, and costs nothing. Your " +
+        "record stands on its own without a claim."));
+      if (!window.ethereum) {
+        var guidance = el("p",
+          "No wallet was found in this browser, so there is " +
+          "nothing to connect yet. To claim this record, open " +
+          "this page in a browser with a wallet installed, " +
+          "such as MetaMask, or in your wallet app's own " +
+          "browser, then come back to this record. Claiming " +
+          "is optional, and your record stands on its own " +
+          "without a claim.");
+        box.appendChild(guidance);
+        var boundary = el("p", window.NPCWalletClaim.BOUNDARY);
+        box.appendChild(boundary);
+        /* A wallet that only announces itself (EIP-6963) and
+         * never touches window.ethereum still gets its chance:
+         * if one answers, the guidance gives way to the form. */
+        window.NPCWalletClaim.discoverProvider({
+          events: window, ethereum: window.ethereum
+        }).then(function (found) {
+          if (!found || !found.provider) return;
+          guidance.remove();
+          boundary.remove();
+          offerClaim();
+        });
+        return;
+      }
+      offerClaim();
     });
   }
   window.npcWalletClaimBox = buildBox;
@@ -2512,6 +2550,19 @@ def privacy_view(last_updated):
     the resting reply on every case), and the policy does not
     describe a chat visitors cannot use. The section returns,
     with the bundle built chat-on, when a grounded rerun passes.
+    2026-11-23: the policy gains the "Biblo chat and your check
+    balance" section (from the v1.2 privacy practices draft),
+    placed after the AI generation check section, for the
+    extension v1.2.0 store submission. It describes the extension
+    popup's own Biblo tab and the credit codes the Usage tab
+    reads, not the site chat widget; the site-chat section stays
+    out on the 2026-10-28 rule above.
+    2026-11-24: the Biblo chat section's closing paragraph is
+    corrected: video checks are described as live (they went
+    live in production with the v6.7 API deploy on 2026-11-19)
+    and audio checks as still to open. Staged in source only;
+    it rides the next dashboard drop, and the extension packet's
+    privacy texts were corrected in the same pass.
     """
     return """
 <p class="kicker">NPC Verify</p>
@@ -2535,6 +2586,11 @@ def privacy_view(last_updated):
 <p>When you press it, the extension sends the image to the NPC verification API, and the API passes the image to Sightengine, an outside detection service, which returns a score for how likely the image is to have been generated by AI. The extension shows that score, with its number, as a signal, not proof.</p>
 <p>NPC Labs does not keep a copy of the image. Sightengine's handling of images submitted for checking is governed by Sightengine's own privacy terms.</p>
 <p>If you never press the button, no image is ever sent anywhere.</p>
+
+<h2>Biblo chat and your check balance</h2>
+<p>The popup includes a Biblo tab. When you send a message there, your message goes to the NPC API so Biblo can answer, and the NPC Labs team may read chats to improve the answers. Chat answers are conversation, not records. If you rate an answer with the thumbs buttons, that rating is sent too. Biblo chat needs no account and no sign-in.</p>
+<p>If you redeem a Verifier Pass or a check pack, the code is stored on your device and sent to the NPC API so the Usage tab can show your balance. The extension never sees or stores payment card details; purchases happen on the NPC website.</p>
+<p>Video checks are live in this version: a video check runs only when you pick a video and press its button, and sends the video's address to the NPC API to return a detection score. Audio checks are included and open soon; until the audio service opens, choosing one shows the check as unavailable and sends nothing for checking.</p>
 
 <h2>What the extension does not do</h2>
 <p>No accounts. No analytics. No advertising. No tracking across sites. No sale or sharing of data with third parties. No remote code: everything the extension runs ships inside the extension.</p>
